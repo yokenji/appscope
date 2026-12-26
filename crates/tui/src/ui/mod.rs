@@ -498,6 +498,11 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         let boxes = app.bars.iter().any(|b| b.fixed);
         let server = app.server.is_some();
         let on_tree = matches!(app.detail, Some((_, Tab::Files | Tab::Processes)));
+        let quit = match (server, app.from_page) {
+            (true, true) => "back to the servers",
+            (true, false) => "back to this PC",
+            _ => "quit",
+        };
         let names = if app.names.on { "show IPs" } else { "show names" };
         let keys: &[(&str, &str)] = if app.focus.is_some() {
             &[
@@ -523,7 +528,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("r", "read again"),
                 ("s", "sort"),
                 ("?", "help"),
-                ("q", "quit"),
+                ("q", quit),
             ]
         } else if app.on_servers() {
             &[
@@ -589,20 +594,13 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("?", "help"),
                 ("c", "connect"),
                 ("a", "alerts"),
-                (
-                    "q",
-                    match (server, app.from_page) {
-                        (true, true) => "back to the servers",
-                        (true, false) => "back to this PC",
-                        _ => "quit",
-                    },
-                ),
+                ("q", quit),
             ]
         };
         let useful = keys.iter().filter(|(key, _)| match *key {
             "Esc" | "f" if app.on_usage() => true,
             "→ ←" | "r" if app.on_usage() => !app.usage.largest,
-            "u" => app.view == View::Disk && !server,
+            "u" => app.view == View::Disk,
             "Esc" => app.focus.is_some() || app.detail.is_some() || app.selected_key.is_some(),
             "b" => boxes,
             "o" => app.view == View::Network,
@@ -1345,6 +1343,48 @@ mod tests {
         assert_eq!(reads(&mut a), 0);
         press(&mut a, "3");
         assert!(!a.on_usage());
+    }
+
+    #[test]
+    fn shows_what_fills_the_disk_of_a_server() {
+        let mut a = app(ThemeName::ModernDark);
+        a.watch_server(Server::new("me@web", "", "").unwrap());
+        a.update(Update::Users(vec![(1000, "admin".into())], 1000));
+        press(&mut a, "3u");
+        let mut asked = a.take_commands().into_iter();
+        assert!(asked.any(|c| matches!(c, Command::Usage(m) if m == "/")));
+        a.update(Update::Usage(
+            "/".into(),
+            crate::usage::Progress::Ready(Box::new(demo::usage())),
+        ));
+        render(&mut a, 120, 30);
+        press(&mut a, "↓↓↓↓");
+        let screen = render(&mut a, 120, 30);
+        assert!(
+            screen.contains("@ me@web") && screen.contains("q back to this PC"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("3 folders here can only be opened with admin rights. Connect with sudo"),
+            "{screen}"
+        );
+        // As root there is nothing more to see.
+        a.update(Update::Users(vec![(0, "root".into())], 0));
+        press(&mut a, "\u{1b}u");
+        render(&mut a, 120, 30);
+        press(&mut a, "↓↓↓↓");
+        assert!(!render(&mut a, 120, 30).contains("Connect with sudo"));
+        // The connection was lost while it was reading.
+        press(&mut a, "r");
+        a.take_commands();
+        a.update(Update::Usage("/".into(), crate::usage::Progress::Failed));
+        render(&mut a, 120, 30);
+        press(&mut a, "↓");
+        let up = KeyEvent::from(KeyCode::Home);
+        a.key(up);
+        assert!(render(&mut a, 120, 30).contains("could not be read"));
+        press(&mut a, "\n");
+        assert!(a.take_commands().iter().any(|c| matches!(c, Command::Usage(_))));
     }
 
     #[test]

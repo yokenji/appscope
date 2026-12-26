@@ -3,6 +3,7 @@
 pub mod logs;
 pub mod manage;
 pub mod protocol;
+pub mod usage;
 
 use std::net::IpAddr;
 use std::ops::AddAssign;

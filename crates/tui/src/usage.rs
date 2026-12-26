@@ -2,44 +2,35 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use appscope_collector::usage::{Amount, Found, Node, scan};
+use appscope_collector::usage;
 use appscope_common::Filesystem;
+use appscope_common::usage::{Amount, Found, Node};
 use ratatui::crossterm::event::KeyCode;
 
 use crate::app::count;
 use crate::format::{bytes, duration};
 use crate::sort::{Col, List, Sorting};
 use crate::source::Update;
-use crate::space::{docker_size, run};
 
 /// A smaller difference says nothing.
 const WORTH_TELLING: u64 = 100 << 20;
 const LARGEST: usize = 500;
 
-pub enum Progress {
-    Reading(Amount),
-    Ready(Box<Usage>),
-    Failed,
-}
+pub type Progress = appscope_common::usage::Progress<Usage>;
 
 /// One disk that was read.
 pub struct Usage {
     found: Found,
-    /// Its folder is closed, but Docker tells the sizes.
-    docker: Option<Node>,
-    /// In use on this disk at that moment.
-    used: u64,
     at: Instant,
     /// Path and size, the largest first.
     largest: Vec<(String, u64)>,
 }
 
 impl Usage {
-    pub fn new(found: Found, docker: Option<Node>, used: u64) -> Self {
+    pub fn new(found: Found) -> Self {
         let mut sizes = Vec::new();
         each_file(&found.root, "", &mut |_, _, n| sizes.push(n));
         sizes.sort_unstable_by_key(|n| Reverse(*n));
@@ -54,8 +45,6 @@ impl Usage {
         largest.truncate(LARGEST);
         Self {
             found,
-            docker,
-            used,
             at: Instant::now(),
             largest,
         }
@@ -63,8 +52,9 @@ impl Usage {
 
     /// Space that nobody told about.
     fn missing(&self) -> u64 {
-        let docker = self.docker.as_ref().map_or(0, |d| d.bytes);
-        self.used.saturating_sub(self.found.root.bytes + docker)
+        let docker = self.found.docker.as_ref().map_or(0, |d| d.bytes);
+        let known = self.found.root.bytes.saturating_add(docker);
+        self.found.used.saturating_sub(known)
     }
 }
 
@@ -90,60 +80,12 @@ fn join(folder: &str, name: &str) -> String {
 /// Runs in its own thread and stops when the screen is gone.
 pub fn read(mount: &str, updates: &Sender<Update>) {
     let tell = |progress| updates.send(Update::Usage(mount.to_owned(), progress)).is_ok();
-    let found = scan(Path::new(mount), |amount| tell(Progress::Reading(amount)));
-    let Some(found) = found else {
-        tell(Progress::Failed);
-        return;
-    };
-    let docker = docker(&found);
-    // As the app reads it for the list of disks.
-    let used = rustix::fs::statvfs(mount).map_or(0, |v| v.f_blocks.saturating_sub(v.f_bfree) * v.f_frsize);
-    tell(Progress::Ready(Box::new(Usage::new(found, docker, used))));
+    let found = usage::read(mount, |amount| tell(Progress::Reading(amount)));
+    tell(ready(found));
 }
 
-/// What Docker says about its folder, when that is on this disk and closed.
-fn docker(found: &Found) -> Option<Node> {
-    if found.closed.is_empty() {
-        return None;
-    }
-    let place = run("docker", &["info", "-f", "{{.DockerRootDir}}"])?;
-    let place = Path::new(place.trim());
-    if !found.closed.iter().any(|c| place.starts_with(c)) {
-        return None;
-    }
-    let totals = run("docker", &["system", "df", "--format", "{{.Type}}\t{{.Size}}"])?;
-    let volumes = "{{range .Volumes}}{{.Name}}\t{{.Size}}\n{{end}}";
-    let volumes = run("docker", &["system", "df", "-v", "--format", volumes]).unwrap_or_default();
-    Some(docker_node(&totals, &volumes))
-}
-
-fn docker_node(totals: &str, volumes: &str) -> Node {
-    let list = |text: &str| -> Vec<Node> {
-        let lines = text.lines().filter_map(|l| {
-            let (name, size) = l.split_once('\t')?;
-            Some(Node {
-                name: name.to_owned(),
-                bytes: docker_size(size)?,
-                ..Node::default()
-            })
-        });
-        lines.filter(|n| n.bytes > 0).collect()
-    };
-    let mut children = list(totals);
-    for child in &mut children {
-        if child.name == "Local Volumes" {
-            child.name = "Volumes".into();
-            child.children = list(volumes);
-            child.folder = !child.children.is_empty();
-        }
-    }
-    Node {
-        name: "Docker".into(),
-        bytes: children.iter().map(|c| c.bytes).sum(),
-        folder: true,
-        children,
-        ..Node::default()
-    }
+pub fn ready(found: Option<Found>) -> Progress {
+    found.map_or(Progress::Failed, |f| Progress::Ready(Box::new(Usage::new(f))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +121,8 @@ pub struct Disks {
     pub on: bool,
     /// The largest files instead of the folders.
     pub largest: bool,
+    /// Another connection to this server would show more.
+    pub sudo_helps: bool,
     disks: HashMap<String, Progress>,
     /// What the user opened, by the name of its line.
     open: HashMap<String, bool>,
@@ -188,6 +132,10 @@ pub struct Disks {
 
 impl Disks {
     pub fn update(&mut self, mount: String, progress: Progress) {
+        if matches!(progress, Progress::Failed) {
+            // Opening it again tries again.
+            self.open.remove(&mount);
+        }
         self.disks.insert(mount, progress);
     }
 
@@ -274,7 +222,7 @@ impl Disks {
                 open: None,
                 bytes: Some(*n),
                 files: 0,
-                share: Some(share(*n, usage.used)),
+                share: Some(share(*n, usage.found.used)),
                 about: path.clone(),
             }));
         }
@@ -299,7 +247,9 @@ impl Disks {
                         ),
                     ),
                     Some(Progress::Reading(_)) => (0, "This can take a minute on a large disk.".into()),
-                    Some(Progress::Failed) => (0, "This disk could not be read.".into()),
+                    Some(Progress::Failed) => {
+                        (0, "This disk could not be read. Press Enter to try again.".into())
+                    }
                     None => (0, "Press Enter to see what fills this disk.".into()),
                 };
                 Row {
@@ -346,8 +296,8 @@ impl Disks {
     fn inside_disk(&self, usage: &Usage, sorting: &Sorting, out: &mut Vec<Row>) {
         let mount = &usage.found.root.name;
         let mut extra = Vec::new();
-        if let Some(docker) = &usage.docker {
-            let mut row = self.row(docker, &format!("{mount}\0docker"), 1, usage.used);
+        if let Some(docker) = &usage.found.docker {
+            let mut row = self.row(docker, &format!("{mount}\0docker"), 1, usage.found.used);
             row.about = "As Docker tells it. Its own folder needs admin rights.".into();
             extra.push((row, Some(docker)));
         }
@@ -362,15 +312,18 @@ impl Disks {
                 )
             } else {
                 let folders = count(closed.len(), "folder", "folders");
-                (
-                    "Not visible to you",
-                    format!("{folders} here can only be opened with admin rights."),
-                )
+                let how = if self.sudo_helps {
+                    " Connect with sudo to see them."
+                } else {
+                    ""
+                };
+                let about = format!("{folders} here can only be opened with admin rights.{how}");
+                ("Not visible to you", about)
             };
             let mut row = note(mount, "closed", name.into(), about);
             row.open = (!closed.is_empty()).then(|| self.is_open(&id));
             row.bytes = Some(missing);
-            row.share = Some(share(missing, usage.used));
+            row.share = Some(share(missing, usage.found.used));
             extra.push((row, None));
         }
         let root = &usage.found.root;
@@ -390,7 +343,7 @@ impl Disks {
     ) {
         let mut rows: Vec<(Row, Option<&Node>)> = extra;
         rows.extend(node.children.iter().map(|c| {
-            let row = self.row(c, &join(path, &c.name), depth, usage.used);
+            let row = self.row(c, &join(path, &c.name), depth, usage.found.used);
             (row, Some(c))
         }));
         rows.sort_by_key(|(r, _)| Reverse(r.bytes));
@@ -401,7 +354,7 @@ impl Disks {
             match inner {
                 Some(inner) if open => self.inside(inner, &id, depth + 1, usage, Vec::new(), sorting, out),
                 None if open => out.extend(usage.found.closed.iter().map(|folder| {
-                    let name = folder.display().to_string();
+                    let name = folder.clone();
                     let about = format!("{name}: its size is not known.");
                     let mut row = note(&id, &name, name.clone(), about);
                     row.depth = depth + 1;
@@ -416,12 +369,13 @@ impl Disks {
             } else {
                 "other small files"
             };
-            let about = "Files and folders smaller than 1 MB are not listed one by one.";
-            let mut row = note(path, "small", name.into(), about.into());
+            let least = bytes(usage.found.least);
+            let about = format!("Files and folders smaller than {least} are not listed one by one.");
+            let mut row = note(path, "small", name.into(), about);
             row.depth = depth;
             row.bytes = Some(node.small.bytes);
             row.files = node.small.files;
-            row.share = Some(share(node.small.bytes, usage.used));
+            row.share = Some(share(node.small.bytes, usage.found.used));
             out.push(row);
         }
     }
@@ -547,17 +501,5 @@ mod tests {
         assert_eq!(d.rows[0].name, "/home/alice/Downloads/old-backup.zip");
         assert!(d.rows.windows(2).all(|w| w[0].bytes >= w[1].bytes));
         assert_eq!(d.again(0), None);
-    }
-
-    #[test]
-    fn reads_what_docker_tells() {
-        let node = docker_node(
-            "Images\t81.5GB\nContainers\t0B\nLocal Volumes\t3GB\nBuild Cache\t1.5GB\n",
-            "shop\t2GB\nempty\t0B\nold\t1GB\n",
-        );
-        let names: Vec<&str> = node.children.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["Images", "Volumes", "Build Cache"]);
-        assert_eq!(node.children[1].children.len(), 2);
-        assert_eq!(node.bytes, 86_000_000_000);
     }
 }

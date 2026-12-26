@@ -178,8 +178,11 @@ can take a minute on a large disk. You can do something else in AppScope in the 
 - **Docker** shows its images, volumes, containers and build cache, as Docker itself tells it.
 - **Not visible to you** is space in folders that need admin rights. Open that line to see which.
 
-AppScope only looks here: it can't delete or change anything on this page. It works for the disks of
-this PC, not for servers.
+AppScope only looks here: it can't delete or change anything on this page.
+
+It works for a server too: connect to it and press `u`. The server reads its own folders and sends
+only the largest to your PC. Connect with sudo to see the folders that are closed to your own user.
+Names of folders and files are only shown, never saved.
 
 ## Logs
 

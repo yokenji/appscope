@@ -157,6 +157,7 @@ fn answer(shared: &Shared, request: Request) -> Response {
         | Request::FindLogs(_)
         | Request::Manage(_)
         | Request::Managed
+        | Request::Usage(_)
         | Request::ReadLog { .. } => {
             return Response::Error("unexpected request".into());
         }

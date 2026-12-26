@@ -116,6 +116,60 @@ pub fn logs(id: &str, last: usize) -> io::Result<(bool, BufReader<UnixStream>)> 
     Ok((about["Config"]["Tty"].as_bool() == Some(true), stream))
 }
 
+/// What Docker's things take on the disk.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DiskUse {
+    pub images: u64,
+    pub containers: u64,
+    /// Name and size.
+    pub volumes: Vec<(String, u64)>,
+    pub build_cache: u64,
+}
+
+fn get(path: &str, wait: Duration) -> io::Result<serde_json::Value> {
+    let stream = ask(path)?;
+    stream.set_read_timeout(Some(wait))?;
+    let mut text = String::new();
+    open(stream)?.take(64 << 20).read_to_string(&mut text)?;
+    serde_json::from_str(&text).map_err(io::Error::other)
+}
+
+/// The folder where Docker keeps everything.
+pub fn folder() -> Option<String> {
+    let info = get("/info", Duration::from_secs(5)).ok()?;
+    info["DockerRootDir"].as_str().map(str::to_owned)
+}
+
+/// Docker reads its folders for this, so it can take a while.
+pub fn disk_use() -> Option<DiskUse> {
+    get("/system/df", Duration::from_secs(120))
+        .ok()
+        .map(|v| parse_disk_use(&v))
+}
+
+fn parse_disk_use(v: &serde_json::Value) -> DiskUse {
+    // Newer versions of Docker also have it in another form.
+    let list = |old: &str, new: &str| {
+        let list = v[old].as_array().or_else(|| v[new]["Items"].as_array());
+        list.cloned().unwrap_or_default()
+    };
+    let sum = |list: Vec<serde_json::Value>, size: &str| list.iter().filter_map(|i| i[size].as_u64()).sum();
+    let images = v["LayersSize"].as_u64();
+    DiskUse {
+        images: images
+            .or_else(|| v["ImageUsage"]["TotalSize"].as_u64())
+            .unwrap_or_default(),
+        containers: sum(list("Containers", "ContainerUsage"), "SizeRw"),
+        volumes: list("Volumes", "VolumeUsage")
+            .iter()
+            // -1 when Docker does not know it.
+            .filter_map(|i| Some((i["Name"].as_str()?.to_owned(), i["UsageData"]["Size"].as_u64()?)))
+            .filter(|(_, n)| *n > 0)
+            .collect(),
+        build_cache: sum(list("BuildCache", "BuildCacheUsage"), "Size"),
+    }
+}
+
 /// Skips the head of an answer, or returns what Docker has against it.
 fn open(stream: UnixStream) -> io::Result<BufReader<UnixStream>> {
     let mut input = BufReader::new(stream);
@@ -179,6 +233,35 @@ fn published(p: &serde_json::Value) -> Option<Published> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_what_docker_takes_on_the_disk() {
+        let old = serde_json::json!({
+            "LayersSize": 800,
+            "Containers": [{"SizeRw": 5}, {"SizeRootFs": 9}],
+            "Volumes": [
+                {"Name": "shop", "UsageData": {"Size": 70}},
+                {"Name": "unknown", "UsageData": {"Size": -1}},
+                {"Name": "none", "UsageData": null}
+            ],
+            "BuildCache": [{"Size": 3}, {"Size": 4}]
+        });
+        let expected = DiskUse {
+            images: 800,
+            containers: 5,
+            volumes: vec![("shop".into(), 70)],
+            build_cache: 7,
+        };
+        assert_eq!(parse_disk_use(&old), expected);
+        let new = serde_json::json!({
+            "ImageUsage": {"TotalSize": 800},
+            "ContainerUsage": {"Items": old["Containers"]},
+            "VolumeUsage": {"Items": old["Volumes"]},
+            "BuildCacheUsage": {"Items": old["BuildCache"]}
+        });
+        assert_eq!(parse_disk_use(&new), expected);
+        assert_eq!(parse_disk_use(&serde_json::Value::Null), DiskUse::default());
+    }
 
     #[test]
     fn parses_names_and_rejects_errors() {

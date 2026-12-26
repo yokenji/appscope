@@ -1231,14 +1231,10 @@ impl App {
     // ---- the page about what fills the disks ----
 
     pub fn on_usage(&self) -> bool {
-        self.usage.on && self.view == View::Disk && self.detail.is_none() && self.server.is_none()
+        self.usage.on && self.view == View::Disk && self.detail.is_none()
     }
 
     fn show_usage(&mut self) {
-        if self.server.is_some() {
-            self.say("This only works for the disks of this PC".into(), false);
-            return;
-        }
         self.detail = None;
         self.set_view(View::Disk);
         self.usage.on = true;
@@ -1257,6 +1253,7 @@ impl App {
 
     /// Prepares the lines to draw and keeps the same one selected.
     pub fn follow_usage(&mut self) {
+        self.usage.sudo_helps = self.server.is_some() && !self.server_root;
         let disks = &self.snapshot.system.filesystems;
         if let Some(i) = self.usage.prepare(disks, &self.sorting) {
             self.detail_selected = i;

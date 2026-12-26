@@ -10,36 +10,13 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use appscope_common::usage::{Amount, Found, Node};
+
+use crate::containers;
+
 /// Anything smaller is only counted, so that millions of files stay small in memory.
 const SMALL: u64 = 1 << 20;
 const TELL_EVERY: Duration = Duration::from_millis(250);
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Node {
-    pub name: String,
-    /// Space really taken, like `du`.
-    pub bytes: u64,
-    /// The files in it; 1 for a file.
-    pub files: u64,
-    pub folder: bool,
-    /// The largest first.
-    pub children: Vec<Node>,
-    /// Everything in this folder that is too small to list.
-    pub small: Amount,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Amount {
-    pub files: u64,
-    pub bytes: u64,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Found {
-    pub root: Node,
-    /// Folders this user may not look into.
-    pub closed: Vec<PathBuf>,
-}
 
 struct Folder {
     id: usize,
@@ -74,9 +51,57 @@ struct Scan<'a> {
     cancel: &'a AtomicBool,
 }
 
+/// Everything about the file system that is mounted here. `tell` as for `scan`.
+pub fn read(mount: &str, tell: impl Fn(Amount) -> bool) -> Option<Found> {
+    let mut found = scan(Path::new(mount), tell)?;
+    found.docker = docker(&found.closed);
+    // The same number as in the list of disks.
+    let in_use = |v: rustix::fs::StatVfs| v.f_blocks.saturating_sub(v.f_bfree) * v.f_frsize;
+    found.used = rustix::fs::statvfs(mount).map_or(0, in_use);
+    Some(found)
+}
+
+/// Docker's own folder is closed to most users, but Docker tells the sizes.
+fn docker(closed: &[String]) -> Option<Node> {
+    if closed.is_empty() {
+        return None;
+    }
+    let place = containers::folder()?;
+    if !closed.iter().any(|c| Path::new(&place).starts_with(c)) {
+        return None;
+    }
+    let part = |(name, bytes): (String, u64)| Node {
+        name,
+        bytes,
+        ..Node::default()
+    };
+    let use_ = containers::disk_use()?;
+    let volumes = Node {
+        folder: !use_.volumes.is_empty(),
+        bytes: use_.volumes.iter().map(|(_, n)| n).sum(),
+        children: use_.volumes.into_iter().map(part).collect(),
+        name: "Volumes".into(),
+        ..Node::default()
+    };
+    let mut children = vec![
+        part(("Images".into(), use_.images)),
+        part(("Containers".into(), use_.containers)),
+        volumes,
+        part(("Build cache".into(), use_.build_cache)),
+    ];
+    children.retain(|c| c.bytes > 0);
+    Some(finish(Node {
+        name: "Docker".into(),
+        bytes: children.iter().map(|c| c.bytes).sum(),
+        folder: true,
+        children,
+        ..Node::default()
+    }))
+}
+
 /// Reads one file system. `tell` hears how far it is and can stop it by
 /// returning `false`.
-pub fn scan(root: &Path, tell: impl Fn(Amount) -> bool) -> Option<Found> {
+fn scan(root: &Path, tell: impl Fn(Amount) -> bool) -> Option<Found> {
     let meta = fs::symlink_metadata(root).ok()?;
     let cancel = AtomicBool::new(false);
     let first = Job {
@@ -137,7 +162,9 @@ pub fn scan(root: &Path, tell: impl Fn(Amount) -> bool) -> Option<Found> {
     closed.sort_unstable();
     Some(Found {
         root: root_node,
-        closed,
+        closed: closed.iter().map(|c| c.display().to_string()).collect(),
+        least: SMALL,
+        ..Found::default()
     })
 }
 
@@ -337,7 +364,9 @@ mod tests {
         fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
-        let Found { root, closed: seen } = found.unwrap();
+        let Found {
+            root, closed: seen, ..
+        } = found.unwrap();
         assert!(stopped.is_none());
         assert_eq!(seen.len() as u64, closed);
         let du = String::from_utf8(du.stdout).unwrap();

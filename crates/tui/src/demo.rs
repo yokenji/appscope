@@ -3,9 +3,9 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use appscope_collector::usage::{Amount, Found, Node};
 use appscope_common::logs::{Level, LogLine, LogSource, LogState, LogUpdate};
 use appscope_common::protocol::{AppTotals, FileOps, FileUse, HistoryPoint, PortTotals};
+use appscope_common::usage::{Amount, Found, Node};
 use appscope_common::*;
 
 use crate::fleet::{Health, State};
@@ -130,17 +130,19 @@ pub fn usage() -> Usage {
         folder("usr", 14.2, vec![]),
         folder("var", 3.1, var),
     ];
-    let found = Found {
+    let volumes = vec![file("shop_database", 18.4), file("old_test", 2.2)];
+    let docker = vec![file("Images", 9.7), folder("Volumes", 0.0, volumes)];
+    Usage::new(Found {
         root: folder("/", 0.1, root),
         closed: vec![
             "/root".into(),
             "/var/lib/docker".into(),
             "/var/lib/private".into(),
         ],
-    };
-    let volumes = vec![file("shop_database", 18.4), file("old_test", 2.2)];
-    let docker = vec![file("Images", 9.7), folder("Volumes", 0.0, volumes)];
-    Usage::new(found, Some(folder("Docker", 0.0, docker)), 91 << 30)
+        docker: Some(folder("Docker", 0.0, docker)),
+        used: 91 << 30,
+        least: 1 << 20,
+    })
 }
 
 pub fn names() -> Vec<(IpAddr, Vec<String>)> {

@@ -16,6 +16,7 @@ use appscope_collector::logs;
 use appscope_collector::sampler::Sampler;
 use appscope_common::logs::{LogSource, LogTarget, LogUpdate};
 use appscope_common::protocol::{self, AppTotals, FileUse, HistoryPoint, Request, Response};
+use appscope_common::usage::Progress;
 use appscope_common::{App, AppId, Snapshot};
 
 use crate::gpu::{Gpu, GpuReader};
@@ -402,6 +403,8 @@ fn follow_remote(
     let mut wanted = Wanted::default();
     let mut logs_found = LogsFound::default();
     let mut names = NamesFound::new(updates, true);
+    // The disks that the server is reading.
+    let mut disks: Vec<String> = Vec::new();
     // What the server is stopping or restarting.
     let mut job: Option<kill::Action> = None;
     let mut next = Instant::now();
@@ -419,7 +422,12 @@ fn follow_remote(
                 wanted = w;
                 continue;
             }
-            Ok(Command::Measure(_) | Command::Usage(_)) => continue,
+            Ok(Command::Measure(_)) => continue,
+            Ok(Command::Usage(mount)) => {
+                disks.push(mount);
+                next = Instant::now();
+                continue;
+            }
             Ok(Command::Kill(action)) => {
                 let started = match link {
                     _ if job.is_some() => Err("something else is still stopping or restarting".into()),
@@ -436,7 +444,15 @@ fn follow_remote(
             Err(RecvTimeoutError::Timeout) => next = Instant::now() + EVERY,
         }
         if let Some(l) = link {
-            match poll_remote(l, &mut greeted, &wanted, &mut logs_found, &mut names, &mut job) {
+            match poll_remote(
+                l,
+                &mut greeted,
+                &wanted,
+                &mut logs_found,
+                &mut names,
+                &mut disks,
+                &mut job,
+            ) {
                 Ok(list) => {
                     for update in list {
                         updates.send(update)?;
@@ -446,6 +462,9 @@ fn follow_remote(
                     (*link, greeted) = (None, false);
                     if let Some(action) = job.take() {
                         updates.send(Update::Killed(action, Err(UNKNOWN.into())))?;
+                    }
+                    for mount in disks.drain(..) {
+                        updates.send(Update::Usage(mount, usage::Progress::Failed))?;
                     }
                     lost = Instant::now();
                     retry = lost + EVERY * 2;
@@ -499,6 +518,7 @@ fn poll_remote(
     wanted: &Wanted,
     logs_found: &mut LogsFound,
     names: &mut NamesFound,
+    disks: &mut Vec<String>,
     job: &mut Option<kill::Action>,
 ) -> Result<Vec<Update>> {
     let mut client = Client {
@@ -522,6 +542,17 @@ fn poll_remote(
         out.push(ask_files(&mut client, app)?);
     }
     out.extend(names.update(Some(&mut client), &wanted.names_of)?);
+    for mount in std::mem::take(disks) {
+        let progress = match client.ask(&Request::Usage(mount.clone()))? {
+            Response::Usage(Progress::Reading(amount)) => {
+                disks.push(mount.clone());
+                Progress::Reading(amount)
+            }
+            Response::Usage(Progress::Ready(packed)) => usage::ready(packed.unpack()),
+            _ => Progress::Failed,
+        };
+        out.push(Update::Usage(mount, progress));
+    }
     if job.is_some()
         && let Response::Managed(Some(result)) = client.ask(&Request::Managed)?
         && let Some(action) = job.take()

@@ -5,6 +5,7 @@
 mod bpf;
 mod files;
 mod udp;
+mod usage;
 
 use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
@@ -19,9 +20,11 @@ use appscope_collector::sockets::Sockets;
 use appscope_collector::{logs, manage, names};
 use appscope_common::Snapshot;
 use appscope_common::protocol::{self, READY, Request, Response};
+use appscope_common::usage::Progress;
 
 use crate::files::FileHooks;
 use crate::udp::{Counters, Udp};
+use crate::usage::Readers;
 
 /// The screen asks every second. Without questions the connection is dead, even
 /// when the server has not noticed that yet.
@@ -100,6 +103,7 @@ fn serve(in_kernel: bool, job: &mut Option<Job>) -> io::Result<()> {
     let mut log_asked = Instant::now();
     let mut files = Tracing::<FileHooks>::default();
     let mut files_asked = Instant::now();
+    let mut disks = Readers::default();
     loop {
         let request: Request = protocol::read(&mut input, Some(MAX_REQUEST))?;
         ASKED.store(start.elapsed().as_secs(), Ordering::Relaxed);
@@ -136,6 +140,18 @@ fn serve(in_kernel: bool, job: &mut Option<Job>) -> io::Result<()> {
                 }
             }
             Request::Names(addresses) => Response::Names(names::recent(&addresses)),
+            Request::Usage(mount) => {
+                // Only what is on screen as a disk of this server.
+                let known = last.as_ref().is_some_and(|(_, s)| {
+                    let mut all = s.system.filesystems.iter();
+                    all.any(|f| f.mount == mount)
+                });
+                Response::Usage(if known {
+                    disks.ask(&mount)
+                } else {
+                    Progress::Failed
+                })
+            }
             Request::FindLogs(target) => {
                 let open = logs::open_logs(&target.pids);
                 Response::Logs(logs::find(&target, open))

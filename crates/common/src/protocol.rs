@@ -9,11 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::logs::{LogSource, LogTarget, LogUpdate, OpenLog};
 use crate::manage::Order;
+use crate::usage::{Packed, Progress};
 use crate::{AppId, DiskIo, Proto, Scope, Snapshot, Traffic};
 
 pub const SOCKET: &str = "/run/appscope/appscope.sock";
 /// Increase on every change to the messages or shared types.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 /// The line after which the helper on a server speaks this protocol.
 pub const READY: &str = "APPSCOPE-READY";
 const MAX_MESSAGE: u32 = 64 << 20;
@@ -61,6 +62,9 @@ pub enum Request {
     Managed,
     /// The names that apps recently looked up for these addresses.
     Names(Vec<IpAddr>),
+    /// What fills the disk of a server that is mounted here. The first time
+    /// starts it; the answer that is ready comes once.
+    Usage(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +89,7 @@ pub enum Response {
     Managed(Option<Result<(), String>>),
     /// Only the addresses with a known name.
     Names(Vec<(IpAddr, Vec<String>)>),
+    Usage(Progress<Packed>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
