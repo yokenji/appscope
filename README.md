@@ -1,20 +1,108 @@
 # AppScope
 
-A terminal monitor that shows your PC, or a Linux server over SSH, per **application**: CPU, memory, GPU, network
-traffic per port, and disk use. Search any app, see what it does, and stop it.
+A terminal monitor for Linux that shows what each **app** is doing, instead of each process:
+CPU, memory, GPU, disk, and network traffic per port. It can also watch a Linux server over
+SSH, without installing anything there.
+
+```
+ AppScope
+ 1 Apps  2 Network  3 Disk  4 System              Live  Today  7 days  30 days
+╭ CPU 61.1% ───────╮╭ Memory 34G/62G ──╮╭ Network 2.1M/s ──╮╭ Disk 11.2M/s ────╮
+│ ⣠⣴⣿⣿⣿⣷⣤⡀         ││ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣀⣀⣀⣀⣀⣀⣀ ││ ↓ 1.9M  ⣶⣿⣿⣿⣿⣿⣶⣶ ││ R 977K  ⣿⣿⣿⣿⣿⣿⣿⣿ │
+│ ⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢀⣠⣶ ││ swap ⣇⣀⣀⣀⣀  2.0G ││         ⣿⣿⣿⣿⣿⣿⣿⣿ ││         ⣿⣿⣿⣿⣿⣿⣿⣿ │
+│ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ ││ gpu  ⣇⣀⣀⣀⣀ 12.0% ││ ↑ 137K  ⣿⣿⣿⣿⣿⣿⣿⣿ ││ W 10.2M ⣄⣀⣀⣀⣀⣠⣶⣿ │
+╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯
+╭ Apps 6 ──────────────────────────────────────────────────────────────────────╮
+│ APP                                              CPU▾    MEM       ↓       ↑ │
+│ llama-server                        ⣿⣿⣿⣿⣀⣀⣀⣀    51.8%   6.0G       ·       · │
+│ Google Chrome                       ⣇⣀⣀⣀⣀⣀⣀⣀     4.3%   4.1G    1.8M    117K │
+│ Slack                               ⣇⣀⣀⣀⣀⣀⣀⣀     3.6%   1.2G       ·       · │
+│ shop-postgres-1 docker              ⣇⣀⣀⣀⣀⣀⣀⣀     1.2%   210M    3.9K    8.8K │
+│ Linux kernel                        ⣇⣀⣀⣀⣀⣀⣀⣀     0.2%     0B       ·       · │
+│ systemd-resolved service            ⣇⣀⣀⣀⣀⣀⣀⣀     0.1%  24.0M    700B    900B │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ / search  Enter details  k stop  s sort  t range  ? help  c connect  q quit
+```
+
+The example shows made-up data.
+
+## What you need
+
+- Linux with systemd, on an Intel or AMD processor
+- A kernel with BTF, which most current distributions have. This file must exist:
+  `/sys/kernel/btf/vmlinux`
+- Rust 1.89 or newer with `rustup`, to build it. The steps below install it.
+
+AppScope is made and used on Ubuntu 26.04. Other distributions may work, but are not tested.
 
 ## Install
 
 ```sh
-sudo apt install clang libelf-dev   # once, for building
-rustup target add x86_64-unknown-linux-musl   # once, for the helper for servers
-./packaging/build.sh                # without sudo
-sudo ./packaging/install.sh         # run both again after an update
-appscope
+# Ubuntu: the tools to build it
+# (leave out rustup if you already have it from rustup.rs)
+sudo apt install git build-essential pkg-config clang libelf-dev rustup
+rustup default stable
+rustup target add x86_64-unknown-linux-musl
+
+# Download and build, without sudo
+git clone https://github.com/yokenji/appscope.git
+cd appscope
+./packaging/build.sh
+
+# Install, with sudo from your own account
+sudo ./packaging/install.sh
 ```
 
-`appscope --demo` shows made-up data without installing anything.
-`sudo ./packaging/uninstall.sh` removes it; add `--purge` to delete the history too.
+Then start it with `appscope`.
+
+To look around first, run `./target/release/appscope --demo` after building. It shows made-up
+data and installs nothing.
+
+**Update:** in the `appscope` folder, run `git pull`, `./packaging/build.sh` and
+`sudo ./packaging/install.sh`.
+
+**Remove:** run `sudo ./packaging/uninstall.sh`. Add `--purge` to delete the saved history too.
+Your settings stay in `~/.config/appscope`.
+
+## First steps
+
+1. The list shows your apps, the busiest first. Press `s` to sort by another column.
+2. Choose an app with `↑` and `↓`. The boxes at the top then show only that app. `Esc` goes back
+   to the whole PC.
+3. Press `Enter` to open the app: its processes, network, files and disk space.
+4. Press `2` for the network traffic per app and port, `3` for disks, `4` for the whole system.
+5. Press `/` to search, for example for a name, or for a port with `:443`.
+6. Press `k` to stop an app. It always asks first. For system services and apps of other
+   users, `sudo` asks for your password.
+
+Press `?` for all keys and `q` to quit.
+
+## Watch a server
+
+Press `c` and choose a server. The list has the names from your SSH config and the servers you
+used before. For a new one, type its address, such as `user@server` or `user@server:2222`.
+Press `q` to go back to your own PC.
+
+You can also start with it:
+
+```sh
+appscope --ssh user@server          # your own apps on the server
+appscope --ssh user@server --sudo   # the apps of all users
+```
+
+- **sudo:** without it, Linux only shows traffic, ports and disk use of your own apps. The
+  rest shows `?`. In the connect window, `Tab` turns sudo on or off. With sudo, the helper
+  below runs as root on the server.
+- **Login:** AppScope uses the `ssh` on your PC, version 8.4 or newer, with your own keys and
+  settings. Questions, such as a password, appear in a window. Passwords are not saved.
+- **On the server:** a small helper program runs while you watch. It deletes its own file when
+  it starts, only reads, and stops when you leave.
+- **Lost connection:** AppScope tries again for 30 seconds, but only if no password is needed.
+  Otherwise you go back to your own PC.
+
+On a server there is no history, file list, disk space per app or GPU, and you cannot stop
+apps. Only TCP traffic is counted, and very short connections can be missed. The server needs
+an Intel or AMD processor.
 
 ## Keys
 
@@ -25,7 +113,7 @@ appscope
 | `Esc` | One step back: close the page, back to the whole PC, clear the search |
 | `Enter` | Open the app: overview, processes, network, files, disk space |
 | `o` | Open ports of the whole PC, and who can reach them |
-| `f` | File tree: everything the app opens, reads and writes |
+| `f` | Files the app opens, reads and writes, as a tree |
 | `→` `←` | Open or close: processes of an app, branches of the process and file trees |
 | `b` | Scroll the next box that has a scrollbar, with `↑` `↓`; `Esc` goes back to the list |
 | `k` | Stop an app or process; always asks first |
@@ -41,81 +129,68 @@ appscope
 The mouse works too: click rows, tabs and column titles, scroll, and pull the scrollbars.
 A list that does not fit gets a scrollbar at its right side.
 
-## Watching a server
+## Good to know about the numbers
 
-Press `c` and choose a server, or start typing: that searches the list, and a name that is not
-in it, such as `user@name:2222`, can be connected to directly. You can also start with `appscope --ssh web-server`. The list has the
-servers used before and the names from your SSH config. `--port` and `--key` are only needed
-for what is not in that config.
+- **CPU** is a share of the whole PC: 100% means that all cores are busy.
+- **Network** is what apps send and receive, without the extra data that networks add. It is a
+  little lower than what your router shows. Ping and other traffic of Linux itself belongs to
+  no app.
+- **Port** is the app's own port when it offers a service, marked `(own)`. Otherwise it is the
+  port it connects to.
+- **Interface** is the network an app uses, such as Wi-Fi or a VPN. A container shows its Docker
+  network.
+- **Can be reached by** shows where a port listens. A firewall can still block it.
+- **Work waits** shows how long programs had to wait for the CPU, memory or disk. A high number
+  means that this part slows the PC down.
+- **Files** counts from the moment you select the app. Files read from memory count too, so it
+  can be more than the real disk traffic. Some kinds of file use are not visible.
+- **Space** finds folders by their name, so it can be wrong. Check before you delete anything.
+- **GPU:** only Intel and NVIDIA. NVIDIA chips are not woken up to be measured, and may report
+  only some processes.
 
-- **Nothing is installed.** AppScope sends one small helper program along, which deletes its own
-  file as soon as it runs. It only reads, opens no port, and ends when you leave, or after a
-  minute without contact.
-- **Your own `ssh` makes the connection**, so keys, agent and jump hosts work as usual. When it
-  has a question, such as a password, a passphrase or whether you trust a new server, AppScope
-  shows it in a window (needs OpenSSH 8.4 or newer on this PC).
-- **Passwords** are passed on to `ssh` or to `sudo` on the server and wiped from memory. They
-  are never saved. AppScope never reads a key. It remembers the server, port, path of the key
-  and the choice for sudo in `~/.config/appscope/config.toml`.
-- **A lost connection** is tried again for 30 seconds, when that needs no password. After that
-  you are back at this PC, and `c` and `Enter` connect again.
-- **Live only:** no history, file tree, disk space per app or GPU, and nothing can be stopped.
-- **As a normal user** Linux shows traffic, ports and disk use of your own processes only; the
-  rest shows `?`. **With sudo** (`Tab` in the connect window, or `--sudo`) or as `root@server`
-  you see the apps of all users and containers.
-- Only TCP is counted, and very short connections can be missed.
-- Works on Linux with an Intel or AMD processor (`x86_64`).
+## How it works and what it saves
 
-## How it works
+AppScope has two parts:
 
-- `appscoped` is a small root service. It counts traffic with eBPF, reads `/proc`, and
-  saves totals once a minute in `/var/lib/appscope/history.db`: minutes for 48 hours,
-  hours for 35 days.
-- `appscope` is the screen and runs as you. Without the service it still works, but
-  without traffic per app, history and the disk use of other users' processes.
+- `appscope` is the screen. It runs as you.
+- `appscoped` is a small service that runs as root, because Linux hides much of this
+  information from normal users. It counts the traffic in the kernel with eBPF. It only reads,
+  cannot stop anything and is not reachable over the network. It answers only root and the
+  user who installed it. That user can then see the apps, commands and file names of all
+  users of this PC.
 
-The service only reads. It has no network listener, answers only root and the user who
-installed it, and cannot stop anything. Stopping happens from the screen, with your own
-rights or after your sudo password.
+Without the service, AppScope still works, but without traffic per app, file list and history.
 
-Command lines, remote addresses and file names are shown live but never saved.
-Environment variables are not read.
+The service saves the totals per app and port in `/var/lib/appscope/history.db`: per minute for
+48 hours and per hour for 35 days. Commands, addresses and file names are shown but not saved.
 
-## What the numbers mean
+AppScope sends nothing to the internet, except over SSH to a server you choose. The servers you
+used (address, port, path of the key, sudo or not) and your theme are saved in
+`~/.config/appscope/config.toml`.
 
-- **Network** is the data apps send and receive, without packet headers and repeats, so it is
-  a little below what your router reports. The total at the top does include headers. Traffic
-  of Linux itself, such as ping, belongs to no app.
-- **Port** is the app's own port when it offers a service, marked `(own)`, otherwise the port
-  it connects to.
-- **Interface** is the one a connection uses, such as Wi-Fi, a cable or a VPN. A container shows
-  its Docker network, because its traffic leaves through that. Traffic shows up after an app
-  sent or received something.
-- **Can be reached by** says on which addresses a port listens. A firewall can still block it.
-  Ports that a container opens later can take up to a minute to appear.
-- **Delay** is the time to the other end and back, and **sent again** counts lost data that was
-  repeated. Only TCP measures these.
-- **Work waits** is the share of the last 10 seconds in which programs had to wait for the CPU,
-  memory or disk. It shows a bottleneck better than how busy something is.
-- **Disk delay** is the average time a read or write took.
-- **Memory** is the private memory of all processes of an app plus its largest shared part.
-- **CPU** is a share of the whole PC: 100% means all cores are busy.
-- **Processes** is a tree of which process started which, also when that is another app. When a
-  process ends, Linux hands its children to systemd, so they then appear as started by systemd.
-- **Files** is a tree of the files an app opens, reads and writes, counted from the moment you
-  select it. It includes files read from memory instead of the disk. Files that were already
-  open appear once they are read or written. Memory-mapped files show that they were opened,
-  not how much was read; some `io_uring` use, renames and deletes are not visible.
-- **Space** matches folders by name. Check them before you delete anything.
-- **NVIDIA** chips are never woken up to be measured, and may report only some processes.
+## Problems
 
-## Development
+- **"Limited data" at the top:** the screen cannot use the service, and the text after it says why.
+  If it is not running, look at `systemctl status appscoped` and `journalctl -u appscoped`.
+- **The build stops:** check that all packages above are installed and that `rustc --version`
+  shows 1.89 or newer.
+- **The counts look wrong:** this checks them against known traffic and files:
+  `cargo build --workspace && sudo ./target/debug/appscope-probe`
+
+## For developers
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace && sudo ./target/debug/appscope-probe   # checks the kernel counters
 ```
 
-Without root: `appscoped --no-kernel --uid $(id -u) --socket /tmp/a.sock --db /tmp/a.db`,
-then `appscope --socket /tmp/a.sock`.
+## License
+
+[MIT](LICENSE). You may use, change and share it, also commercially, as long as you keep the
+copyright notice. There is no warranty.
+
+Everything in `crates/daemon/bpf` has the [GPL-2.0](crates/daemon/bpf/LICENSE) license instead:
+two small programs that run inside the kernel, and `vmlinux.h`, which is made from the kernel.
+They use kernel functions that Linux only allows for programs with a GPL-compatible license.
+They are also part of the built `appscoped`, so if you share that file, the GPL applies to
+that part.

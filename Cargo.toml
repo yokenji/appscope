@@ -5,6 +5,7 @@ members = ["crates/common", "crates/collector", "crates/daemon", "crates/helper"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [workspace.dependencies]
 appscope-common = { path = "crates/common" }

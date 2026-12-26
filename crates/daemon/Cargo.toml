@@ -2,6 +2,7 @@
 name = "appscope-daemon"
 version.workspace = true
 edition.workspace = true
+license = "MIT AND GPL-2.0-only"
 
 [dependencies]
 appscope-collector.workspace = true
