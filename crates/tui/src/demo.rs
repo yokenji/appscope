@@ -34,6 +34,7 @@ fn app(kind: AppKind, id: &str, pid: u32, count: u32, cpu: f32, mem_mb: u64) -> 
         memory: mem_mb << 20,
         disk: DiskIo::default(),
         disk_known: true,
+        net_known: true,
         net: Traffic::default(),
         processes,
         ports: Vec::new(),
@@ -189,7 +190,6 @@ pub fn snapshot(step: u64) -> Snapshot {
             }),
         },
         apps,
-        full: true,
         missed_net: 0,
         missed_disk: 0,
     }

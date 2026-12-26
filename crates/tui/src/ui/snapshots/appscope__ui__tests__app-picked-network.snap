@@ -2,7 +2,8 @@
 source: crates/tui/src/ui/mod.rs
 expression: screen
 ---
-" AppScope   1 Apps  2 Network  3 Disk  4 System                                                                         Live  Today  7 days  30 days  "
+" AppScope                                                                                                                                             "
+" 1 Apps  2 Network  3 Disk  4 System                                                                                    Live  Today  7 days  30 days  "
 "╭ CPU 4.3% of 61.1% ─────────────────╮╭ Memory 4.1G of 34.0G ─────────────╮╭ Network 1.9M, PC 2.1M/s ───────────╮╭ Disk 1.9M, PC 11.2M/s ────────────╮"
 "│ ⣿⣶⣄               ⢀⣴⣾⣿⣿⣶⣄          ││ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ ││ ↓ 1.8M                  ⣀⣤⣶⣾⣿⣿⣿⣷⣶⣤ ││ R 0B                              │"
 "│ ⣿⣿⣿⣷⡀            ⣰⣿⣿⣿⣿⣿⣿⣿⣷⡀        ││ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ ││         ⣶⣤⣀         ⣀⣤⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ ││                                   │"
@@ -43,6 +44,5 @@ expression: screen
 "│                                                                                           ││                                                       │"
 "│                                                                                           ││                                                       │"
 "│                                                                                           ││                                                       │"
-"│                                                                                           ││                                                       │"
 "╰───────────────────────────────────────────────────────────────────────────────────────────╯╰───────────────────────────────────────────────────────╯"
-" Esc whole PC  / search  Enter details  f files  o open ports  k stop  s sort  t range  T theme  ? help  q quit                                       "
+" Esc whole PC  / search  Enter details  f files  o open ports  k stop  s sort  t range  T theme  ? help  c connect  q quit                            "

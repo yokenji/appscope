@@ -10,7 +10,9 @@ use crate::{AppId, DiskIo, Proto, Scope, Snapshot, Traffic};
 
 pub const SOCKET: &str = "/run/appscope/appscope.sock";
 /// Increase on every change to the messages or shared types.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
+/// The line after which the helper on a server speaks this protocol.
+pub const READY: &str = "APPSCOPE-READY";
 const MAX_MESSAGE: u32 = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +36,8 @@ pub enum Request {
     Files {
         app: AppId,
     },
+    /// The names of the users of a server.
+    Users,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +53,7 @@ pub enum Response {
     },
     Files(Vec<FileUse>),
     Error(String),
+    Users(Vec<(u32, String)>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -14,6 +14,7 @@ use crate::sort::{Col, List};
 use crate::theme::Metric;
 
 pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
+    let server = app.server.is_some();
     let theme = app.theme.clone();
     let system = app.snapshot.system.clone();
     let (t, s) = (&theme, &system);
@@ -200,6 +201,10 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let inner = panel(f, t, gpu, title(t, "GPU", String::new(), None), Some(Metric::Cpu));
+    if server {
+        let text = Line::styled("Not available for a server yet", t.dimmed());
+        f.buffer_mut().set_line(inner.x, inner.y, &text, inner.width);
+    }
     for (i, g) in app.gpus.iter().enumerate().take(inner.height as usize) {
         let mut line = vec![Span::styled(format!("{:<20.20} ", g.name), t.dimmed())];
         if g.asleep {
@@ -226,7 +231,7 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
     list.sort_by_key(|i| (std::cmp::Reverse(i.rate.total()), !i.physical, i.name.clone()));
     app.sorting.sort(List::Interfaces, &mut list, |col, i| match col {
         Col::Name => i.name.as_str().into(),
-        Col::Kind => kind_name(i.kind).into(),
+        Col::Kind => kind_name(i.kind, server).into(),
         Col::Down => i.rate.received.into(),
         Col::Up => i.rate.sent.into(),
         _ => i.rate.total().into(),
@@ -243,7 +248,7 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|i| {
             vec![
                 Line::raw(i.name.clone()),
-                Line::styled(kind_name(i.kind), t.dimmed()),
+                Line::styled(kind_name(i.kind, server), t.dimmed()),
                 Line::raw(rate(i.rate.received)),
                 Line::raw(rate(i.rate.sent)),
             ]

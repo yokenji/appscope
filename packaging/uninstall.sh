@@ -8,7 +8,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 systemctl disable --now appscoped.service 2>/dev/null || true
 rm -f /etc/systemd/system/appscoped.service /usr/local/bin/appscope /usr/local/bin/appscoped
-rm -f /usr/local/share/doc/appscope/README.md
+rm -f /usr/local/share/doc/appscope/README.md /usr/local/lib/appscope/appscope-helper-x86_64
+rmdir /usr/local/lib/appscope 2>/dev/null || true
 rmdir /usr/local/share/doc/appscope 2>/dev/null || true
 systemctl daemon-reload
 if [ "${1:-}" = --purge ]; then

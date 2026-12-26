@@ -1,14 +1,15 @@
 # AppScope
 
-A terminal monitor that shows your PC per **application**: CPU, memory, GPU, network
+A terminal monitor that shows your PC, or a Linux server over SSH, per **application**: CPU, memory, GPU, network
 traffic per port, and disk use. Search any app, see what it does, and stop it.
 
 ## Install
 
 ```sh
 sudo apt install clang libelf-dev   # once, for building
-cargo build --release
-sudo ./packaging/install.sh         # run again after an update
+rustup target add x86_64-unknown-linux-musl   # once, for the helper for servers
+./packaging/build.sh                # without sudo
+sudo ./packaging/install.sh         # run both again after an update
 appscope
 ```
 
@@ -32,11 +33,38 @@ appscope
 | `t` | Live, today, 7 days, 30 days |
 | `1`-`4` | On the main screen: Apps, Network, Disk, System |
 | `1`-`5` `Tab` | Inside an app: choose a tab |
+| `c` | Connect to a server |
 | `T` | Choose a theme: Modern dark, Colorful, Minimal |
-| `Space` `?` `q` | Pause, help, quit |
+| `q` | On a server: disconnect, back to this PC. On this PC: quit |
+| `Space` `?` | Pause, help |
 
 The mouse works too: click rows, tabs and column titles, scroll, and pull the scrollbars.
 A list that does not fit gets a scrollbar at its right side.
+
+## Watching a server
+
+Press `c` and choose a server, or start typing: that searches the list, and a name that is not
+in it, such as `user@name:2222`, can be connected to directly. You can also start with `appscope --ssh web-server`. The list has the
+servers used before and the names from your SSH config. `--port` and `--key` are only needed
+for what is not in that config.
+
+- **Nothing is installed.** AppScope sends one small helper program along, which deletes its own
+  file as soon as it runs. It only reads, opens no port, and ends when you leave, or after a
+  minute without contact.
+- **Your own `ssh` makes the connection**, so keys, agent and jump hosts work as usual. When it
+  has a question, such as a password, a passphrase or whether you trust a new server, AppScope
+  shows it in a window (needs OpenSSH 8.4 or newer on this PC).
+- **Passwords** are passed on to `ssh` or to `sudo` on the server and wiped from memory. They
+  are never saved. AppScope never reads a key. It remembers the server, port, path of the key
+  and the choice for sudo in `~/.config/appscope/config.toml`.
+- **A lost connection** is tried again for 30 seconds, when that needs no password. After that
+  you are back at this PC, and `c` and `Enter` connect again.
+- **Live only:** no history, file tree, disk space per app or GPU, and nothing can be stopped.
+- **As a normal user** Linux shows traffic, ports and disk use of your own processes only; the
+  rest shows `?`. **With sudo** (`Tab` in the connect window, or `--sudo`) or as `root@server`
+  you see the apps of all users and containers.
+- Only TCP is counted, and very short connections can be missed.
+- Works on Linux with an Intel or AMD processor (`x86_64`).
 
 ## How it works
 
@@ -86,7 +114,7 @@ Environment variables are not read.
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build && sudo ./target/debug/appscope-probe   # checks the kernel counters
+cargo build --workspace && sudo ./target/debug/appscope-probe   # checks the kernel counters
 ```
 
 Without root: `appscoped --no-kernel --uid $(id -u) --socket /tmp/a.sock --db /tmp/a.db`,

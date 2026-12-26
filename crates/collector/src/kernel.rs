@@ -41,6 +41,10 @@ pub trait KernelCounters {
     /// Removes a flow and returns its final counts.
     fn remove_flow(&self, key: &FlowKey) -> Option<Flow>;
     fn remove_exited(&self, pid: u32);
+    /// Whether it counts the traffic of processes of this user.
+    fn counts(&self, _uid: u32) -> bool {
+        true
+    }
     /// Bytes that could not be attributed: (network, disk).
     fn missed(&self) -> (u64, u64);
 }

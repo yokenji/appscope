@@ -200,6 +200,10 @@ impl Sampler {
             self.count_flows(kernel, now, millis, &mut apps, &mut usage);
             missed = kernel.missed();
         }
+        for app in apps.values_mut().filter(|a| a.id.kind != AppKind::Kernel) {
+            let counted = |p: &Proc| kernel.is_some_and(|k| k.counts(p.uid));
+            app.net_known = app.processes.iter().all(counted);
+        }
         for (id, disk) in &usage.disk {
             if let Some(app) = apps.get_mut(id) {
                 app.disk = DiskIo {
@@ -244,7 +248,6 @@ impl Sampler {
             seq: self.seq,
             system,
             apps,
-            full: kernel.is_some(),
             missed_net: missed.0,
             missed_disk: missed.1,
         };
@@ -617,6 +620,7 @@ fn entry<'a>(apps: &'a mut HashMap<AppId, App>, id: &AppId) -> &'a mut App {
         memory: 0,
         disk: DiskIo::default(),
         disk_known: true,
+        net_known: true,
         net: Traffic::default(),
         processes: Vec::new(),
         ports: Vec::new(),
@@ -721,7 +725,7 @@ mod tests {
         };
         assert_eq!(usage.disk[&brief], disk);
         assert!(fake.exited.borrow().is_empty());
-        assert!(snap.full && snap.missed_net == 3);
+        assert!(snap.missed_net == 3 && snap.apps.iter().all(|a| a.net_known));
 
         // The same totals again mean nothing new was used.
         assert!(s.sample(Some(&fake)).1.net.is_empty());

@@ -2,7 +2,8 @@
 source: crates/tui/src/ui/mod.rs
 expression: "render(&mut a, 120, 36)"
 ---
-" AppScope     Apps    Network    Disk    System                                           Live  Today  7 days  30 days  "
+" AppScope                                                                                                               "
+"   Apps    Network    Disk    System                                                      Live  Today  7 days  30 days  "
 " Google Chrome   1 Overview  2 Processes  3 Network  4 Files  5 Space                                                   "
 "╭ Network interfaces 1 ────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│ INTERFACE                                                                                   TYPE         ↓/s     ↑/s │"
@@ -15,7 +16,6 @@ expression: "render(&mut a, 120, 36)"
 "╭ Connections 1 ───────────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│ CONNECTED WITH                                     PORT              INTERFACE         DELAY  RESENT     ↓/s     ↑/s │"
 "│ 203.0.113.7                                         443 tcp https    wlan0              14ms       2    1.8M    117K │"
-"│                                                                                                                      │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"

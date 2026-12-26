@@ -30,6 +30,14 @@ fn put(f: &mut Frame, area: Rect, lines: &[Line<'static>]) {
     }
 }
 
+fn no_traffic(app: &App, known: bool) -> &'static str {
+    match (known, &app.server) {
+        (true, _) => "No traffic yet",
+        (false, Some(_)) => "Another user's app: connect with sudo",
+        (false, None) => "Needs the AppScope service",
+    }
+}
+
 fn today(app: &App, id: &AppId) -> String {
     match app.today.get(id) {
         Some(t) => format!(
@@ -39,6 +47,7 @@ fn today(app: &App, id: &AppId) -> String {
             bytes(t.disk.read),
             bytes(t.disk.written)
         ),
+        None if app.server.is_some() => "not kept for a server".into(),
         None if app.no_service.is_some() => "needs the service".into(),
         None => "nothing yet".into(),
     }
@@ -136,11 +145,7 @@ fn side_network(f: &mut Frame, app: &mut App, live: &Live, links: u16, area: Rec
         Some(Metric::Net),
     );
     if live.links.is_empty() {
-        let text = if app.snapshot.full {
-            "No traffic yet"
-        } else {
-            "Needs the AppScope service"
-        };
+        let text = no_traffic(app, live.net_known);
         return put(f, inner, &[Line::styled(text, t.dimmed())]);
     }
     let shown = live.links.iter().take(links as usize);
@@ -148,7 +153,10 @@ fn side_network(f: &mut Frame, app: &mut App, live: &Live, links: u16, area: Rec
         .map(|l| {
             let speed = format!("↓{}/s ↑{}/s", bytes(l.rate.received), bytes(l.rate.sent));
             let room = (inner.width as usize).saturating_sub(speed.chars().count() + 1);
-            let name = cut(&format!("{} ({})", l.name, kind_name(l.kind)), room);
+            let name = cut(
+                &format!("{} ({})", l.name, kind_name(l.kind, app.server.is_some())),
+                room,
+            );
             Line::from(vec![
                 Span::raw(format!("{name:<room$} ")),
                 Span::styled(speed, Style::new().fg(t.metric(Metric::Net))),
@@ -247,17 +255,13 @@ fn link_table(f: &mut Frame, app: &mut App, live: &Live, area: Rect) {
     );
     let inner = panel(f, t, area, heading, Some(Metric::Net));
     if live.links.is_empty() {
-        let text = if app.snapshot.full {
-            "No traffic yet"
-        } else {
-            "Needs the AppScope service"
-        };
+        let text = no_traffic(app, live.net_known);
         return put(f, inner, &[Line::styled(text, t.dimmed())]);
     }
     let mut list = live.links.clone();
     app.sorting.sort(List::Links, &mut list, |col, l| match col {
         Col::Name => l.name.as_str().into(),
-        Col::Kind => kind_name(l.kind).into(),
+        Col::Kind => kind_name(l.kind, app.server.is_some()).into(),
         Col::Down => l.rate.received.into(),
         Col::Up => l.rate.sent.into(),
         _ => l.rate.total().into(),
@@ -274,7 +278,7 @@ fn link_table(f: &mut Frame, app: &mut App, live: &Live, area: Rect) {
         .map(|l| {
             vec![
                 Line::raw(l.name.clone()),
-                Line::styled(kind_name(l.kind), t.dimmed()),
+                Line::styled(kind_name(l.kind, app.server.is_some()), t.dimmed()),
                 Line::raw(rate(l.rate.received)),
                 Line::raw(rate(l.rate.sent)),
             ]
@@ -411,20 +415,23 @@ fn port_table(
         (column("↑/s", 7), Col::Up),
     ];
     let columns = sortable(app, List::Ports, columns);
+    let server = app.server.is_some();
     let place = |p: &Port| match (p.listening, p.scope) {
         // The Network tab of the app has room for the whole story.
         (true, _) if short => match p.reach {
-            Some(Reach::ThisPc) => "open, this PC".into(),
+            Some(Reach::ThisPc) => format!("open, {}", if server { "itself" } else { "this PC" }),
             Some(Reach::Docker) => "open, Docker".into(),
             Some(Reach::Network) => "open, network".into(),
             None => "open".into(),
         },
         (true, s) => {
-            let who = p.reach.map(|r| format!(" to {}", reach_text(r, p.published)));
-            let used = s.map(|_| format!(", used from {}", scope_name(s)));
+            let who = p
+                .reach
+                .map(|r| format!(" to {}", reach_text(r, p.published, server)));
+            let used = s.map(|_| format!(", used from {}", scope_name(s, server)));
             format!("open{}{}", who.unwrap_or_default(), used.unwrap_or_default())
         }
-        (false, s) => format!("to {}", scope_name(s)),
+        (false, s) => format!("to {}", scope_name(s, server)),
     };
     let mut list = live.ports.clone();
     app.sorting.sort(List::Ports, &mut list, |col, p| match col {
@@ -543,13 +550,9 @@ fn overview(f: &mut Frame, app: &App, id: &AppId, live: Option<&Live>, area: Rec
         let links: Vec<String> = a
             .links
             .iter()
-            .map(|l| format!("{} ({})", l.name, kind_name(l.kind)))
+            .map(|l| format!("{} ({})", l.name, kind_name(l.kind, app.server.is_some())))
             .collect();
-        let none = if app.snapshot.full {
-            "no traffic yet"
-        } else {
-            "needs the service"
-        };
+        let none = no_traffic(app, a.net_known);
         let links = if links.is_empty() {
             none.to_owned()
         } else {
@@ -850,6 +853,7 @@ fn connections(f: &mut Frame, app: &mut App, a: &Live, area: Rect) {
 /// What to say when there is no tree to show.
 fn no_files(app: &App, id: &AppId) -> Option<String> {
     match &app.files {
+        _ if app.server.is_some() => Some("Not available for a server yet".into()),
         _ if app.no_service.is_some() => Some("Watching files needs the AppScope service".into()),
         Some(f) if f.app == *id => match &f.error {
             Some(e) => Some(format!("Cannot watch files: {e}")),
@@ -1029,6 +1033,7 @@ fn space_table(f: &mut Frame, app: &mut App, id: &AppId, area: Rect, full: bool)
         Some(list) if list.is_empty() => "No package or folders found for this app",
         Some(_) if full => "Folders are matched by name, so check them before you delete anything.",
         Some(_) => "",
+        None if app.server.is_some() => "Not available for a server yet",
         None if app.live_app(id).is_none() => "Not running, so its folders are not known",
         None => "Measuring… big folders can take a while",
     };
@@ -1081,6 +1086,10 @@ fn space_table(f: &mut Frame, app: &mut App, id: &AppId, area: Rect, full: bool)
 fn history(f: &mut Frame, app: &App, id: &AppId, area: Rect) {
     let t = &app.theme;
     let (step, points) = match &app.history {
+        _ if app.server.is_some() => {
+            let text = "For a server there is only live data";
+            return put(f, area, &[Line::styled(text, t.dimmed())]);
+        }
         _ if app.no_service.is_some() => {
             return put(
                 f,

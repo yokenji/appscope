@@ -42,7 +42,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     let banner = u16::from(app.no_service.is_some());
     let [head, note, body, foot] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Length(banner),
         Constraint::Min(0),
         Constraint::Length(1),
@@ -50,7 +50,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(area);
     header(f, app, head);
     if let Some(reason) = &app.no_service {
-        let text = format!(" ! Limited data: {reason}. No traffic per app and no history. See README.md");
+        let text = match app.server {
+            Some(_) => format!(" ! {reason}"),
+            None => format!(" ! Limited data: {reason}. No traffic per app and no history. See README.md"),
+        };
         let style = Style::new().fg(app.theme.warn);
         f.buffer_mut()
             .set_line(note.x, note.y, &Line::styled(text, style), note.width);
@@ -84,12 +87,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     popup::draw(f, app, area);
 }
 
+/// The machine on the first line, and what to see of it on the second.
 fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme.clone();
     let buf = f.buffer_mut();
-    let mut x = area.x + 1;
-    buf.set_string(x, area.y, "AppScope", t.strong());
-    x += 10;
+    let mut line = vec![Span::raw(" "), Span::styled("AppScope", t.strong())];
+    if let Some(server) = &app.server {
+        let sudo = if server.sudo { " sudo" } else { "" };
+        let name = widgets::cut(&server.label(), (area.width as usize).saturating_sub(28));
+        let style = Style::new().fg(t.accent).add_modifier(Modifier::BOLD);
+        line.push(Span::styled(format!(" @ {name}{sudo}"), style));
+    }
+    buf.set_line(area.x, area.y, &Line::from(line), area.width);
+    if app.paused {
+        let style = Style::new().fg(t.warn).add_modifier(Modifier::BOLD);
+        buf.set_string(area.right().saturating_sub(7), area.y, "PAUSED", style);
+    }
+    let area = Rect {
+        y: area.y + 1,
+        height: 1,
+        ..area
+    };
+    let mut x = area.x;
     let tab = |on: bool| {
         if on {
             Style::new()
@@ -115,16 +134,8 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let width: u16 = Range::ALL.iter().map(|r| r.label().len() as u16 + 2).sum();
     let mut right = area.right().saturating_sub(width + 1);
-    if app.paused {
-        let at = right.saturating_sub(9).max(x);
-        buf.set_string(
-            at,
-            area.y,
-            "PAUSED",
-            Style::new().fg(t.warn).add_modifier(Modifier::BOLD),
-        );
-    }
-    if right > x {
+    // A server keeps no history, so there is nothing to choose.
+    if right > x && app.server.is_none() {
         for r in Range::ALL {
             let text = format!(" {} ", r.label());
             let w = text.len() as u16;
@@ -280,6 +291,12 @@ fn app_dashboard(f: &mut Frame, app: &App, id: &AppId, area: Rect) {
     );
     graph(f.buffer_mut(), t, inner, &series.cpu, None, Metric::Cpu);
 
+    let all = if app.server.is_some() { "all" } else { "PC" };
+    let unknown = if app.server.is_some() {
+        "unknown"
+    } else {
+        "no service"
+    };
     let text = of(live.map(|a| format!("{} of {}", size(a.memory), size(s.mem_used))));
     let heading = title(t, "Memory", text, Some(Metric::Memory));
     let mut inner = panel(f, t, areas[1], heading, Some(Metric::Memory));
@@ -293,10 +310,10 @@ fn app_dashboard(f: &mut Frame, app: &App, id: &AppId, area: Rect) {
     }
     graph(f.buffer_mut(), t, inner, &series.memory, None, Metric::Memory);
 
-    let text = of(live.map(|a| match app.snapshot.full {
+    let text = of(live.map(|a| match a.net_known {
         true if small => format!("{}/s", bytes(a.net.total())),
-        true => format!("{}, PC {}/s", size(a.net.total()), size(s.net.total())),
-        false => "no service".into(),
+        true => format!("{}, {all} {}/s", size(a.net.total()), size(s.net.total())),
+        false => unknown.into(),
     }));
     let net = live.map(|a| a.net).unwrap_or_default();
     let halves = [("↓", net.received, &series.down), ("↑", net.sent, &series.up)];
@@ -311,8 +328,8 @@ fn app_dashboard(f: &mut Frame, app: &App, id: &AppId, area: Rect) {
 
     let text = of(live.map(|a| match a.disk_known {
         true if small => format!("{}/s", bytes(a.disk.total())),
-        true => format!("{}, PC {}/s", size(a.disk.total()), size(s.disk.total())),
-        false => "no service".into(),
+        true => format!("{}, {all} {}/s", size(a.disk.total()), size(s.disk.total())),
+        false => unknown.into(),
     }));
     let disk = live.map(|a| a.disk).unwrap_or_default();
     let halves = [
@@ -386,6 +403,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         )
     } else {
         let boxes = app.bars.iter().any(|b| b.fixed);
+        let server = app.server.is_some();
         let on_tree = matches!(app.detail, Some((_, Tab::Files | Tab::Processes)));
         let keys: &[(&str, &str)] = if app.focus.is_some() {
             &[
@@ -419,7 +437,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             ]
         } else {
             &[
-                ("Esc", "whole PC"),
+                ("Esc", if server { "whole server" } else { "whole PC" }),
                 ("/", "search"),
                 ("Enter", "details"),
                 ("f", "files"),
@@ -431,7 +449,8 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("t", "range"),
                 ("T", "theme"),
                 ("?", "help"),
-                ("q", "quit"),
+                ("c", "connect"),
+                ("q", if server { "back to this PC" } else { "quit" }),
             ]
         };
         let mut spans = vec![Span::raw(" ")];
@@ -440,7 +459,9 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             "b" => boxes,
             "o" => app.view == View::Network,
             "→" => app.view == View::Apps && area.width >= 120,
-            "f" => area.width >= 120,
+            "f" => area.width >= 120 && !server,
+            "k" | "t" => !server,
+            "T" => area.width >= 100,
             _ => true,
         }) {
             spans.push(Span::styled(*key, t.strong()));
@@ -460,6 +481,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::app::Effect;
+    use crate::remote::Server;
     use crate::sort::{Col, List};
     use crate::source::Update;
     use crate::theme::ThemeName;
@@ -923,10 +946,185 @@ mod tests {
         )));
         press(&mut a, "t");
         assert_eq!(a.range, Range::Live);
-        a.snapshot.full = false;
+        for one in &mut a.snapshot.apps {
+            one.net_known = false;
+        }
         press(&mut a, "↓");
         let screen = render(&mut a, 120, 30);
         assert!(screen.contains("Limited data") && screen.contains("Network no service"));
+    }
+
+    #[test]
+    fn a_server_shows_nothing_of_this_pc() {
+        let mut a = app(ThemeName::ModernDark);
+        a.gpus.clear();
+        a.today.clear();
+        a.watch_server(Server::new("me@web", "", "").unwrap());
+        a.update(Update::Users(vec![(1000, "admin".into())]));
+        let other = a.snapshot.apps[0].id.clone();
+        a.snapshot.apps[0].net_known = false;
+        a.snapshot.apps[0].links.clear();
+        insta::assert_snapshot!("server", render(&mut a, 200, 50));
+        assert!(render(&mut a, 80, 24).contains("@ me@web"));
+        // Stopping would hit a process of this PC with the same number.
+        press(&mut a, "k");
+        assert!(a.popup.is_none());
+        press(&mut a, "t");
+        assert_eq!(a.range, Range::Live);
+        a.detail = Some((other, Tab::Network));
+        let network = render(&mut a, 200, 50);
+        assert!(network.contains("connect with sudo"));
+        for key in ["1", "2", "4", "5"] {
+            press(&mut a, key);
+            assert!(!render(&mut a, 200, 50).contains("alice (you)"), "{key}");
+        }
+        assert!(render(&mut a, 200, 50).contains("Not available for a server yet"));
+        let asked = a.take_commands();
+        let measures = |c: &crate::source::Command| matches!(c, crate::source::Command::Measure(_));
+        assert!(!asked.iter().any(measures));
+    }
+
+    #[test]
+    fn ssh_asks_in_a_window() {
+        let mut a = app(ThemeName::ModernDark);
+        let question = |text: &str, yes_or_no| crate::ask::Question {
+            text: text.into(),
+            yes_or_no,
+            sudo: false,
+        };
+        let answer = |a: &mut App| match a.key(KeyEvent::from(KeyCode::Enter)) {
+            Effect::Answer(text) => text.to_string(),
+            _ => panic!("no answer"),
+        };
+        a.connecting("me@web".into());
+        a.ssh_said("Permission denied, please try again.".into());
+        a.ssh_asks("me@web".into(), question("me@web's password:", false));
+        press(&mut a, "gq eheim");
+        let screen = render(&mut a, 80, 24);
+        assert!(!screen.contains("heim"));
+        insta::assert_snapshot!("question-password", screen);
+        assert_eq!(answer(&mut a), "gq eheim");
+        // Sudo looks different, so that it is clear which password it wants.
+        let mut sudo = question("Password for sudo on me@web:", false);
+        sudo.sudo = true;
+        a.ssh_asks("me@web".into(), sudo);
+        for theme in ThemeName::ALL {
+            a.set_theme(theme);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| draw(f, &mut a)).unwrap();
+            let (buffer, warn) = (terminal.backend().buffer(), a.theme.warn);
+            assert!(
+                buffer.content.iter().filter(|c| c.fg == warn).count() > 20,
+                "{theme:?}"
+            );
+        }
+        a.set_theme(ThemeName::ModernDark);
+        insta::assert_snapshot!("question-sudo", render(&mut a, 80, 24));
+        assert_eq!(answer(&mut a), "");
+        // Trusting a new server is never the answer by accident.
+        let text = "The authenticity of host 'web' can't be established.\n\u{1b}[2JAre you sure (yes/no)?";
+        a.ssh_asks("me@web".into(), question(text, true));
+        insta::assert_snapshot!("question-trust", render(&mut a, 80, 24));
+        assert_eq!(answer(&mut a), "no");
+        press(&mut a, "↓");
+        assert_eq!(answer(&mut a), "yes");
+        assert!(matches!(
+            a.key(KeyEvent::from(KeyCode::Esc)),
+            Effect::CancelConnecting
+        ));
+        // Ctrl+C cancels as well, instead of ending the program.
+        a.connecting("me@web".into());
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(a.key(ctrl_c), Effect::CancelConnecting));
+        assert!(matches!(a.key(ctrl_c), Effect::Quit));
+    }
+
+    #[test]
+    fn disconnecting_goes_back_to_this_pc() {
+        let mut a = app(ThemeName::ModernDark);
+        let d = KeyEvent::from(KeyCode::Char('d'));
+        assert!(matches!(a.key(d), Effect::None));
+        a.watch_server(Server::new("web", "", "").unwrap());
+        assert!(render(&mut a, 120, 30).contains("q back to this PC"));
+        assert!(matches!(a.key(d), Effect::Connect(None)));
+        // The same with q, also from inside an app; Ctrl+C ends the program.
+        let q = KeyEvent::from(KeyCode::Char('q'));
+        assert!(matches!(a.key(q), Effect::Connect(None)));
+        press(&mut a, "↓\n");
+        assert!(a.detail.is_some() && matches!(a.key(q), Effect::Connect(None)));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(a.key(ctrl_c), Effect::Quit));
+        a.server = None;
+        assert!(matches!(a.key(q), Effect::Quit));
+        a.update(Update::Ended("timed out".into()));
+        assert_eq!(a.ended.as_deref(), Some("timed out"));
+    }
+
+    #[test]
+    fn a_long_list_of_servers_scrolls() {
+        let mut a = app(ThemeName::ModernDark);
+        let server = |i| (Server::new(&format!("server-{i}"), "", "").unwrap(), false);
+        a.servers = (0..40).map(server).collect();
+        press(&mut a, "c");
+        for _ in 0..30 {
+            press(&mut a, "↓");
+        }
+        let screen = render(&mut a, 80, 24);
+        assert!(screen.contains("▸ server-29") && screen.contains("type to search"));
+        assert!(screen.contains("Enter connect"));
+    }
+
+    #[test]
+    fn choosing_a_server() {
+        let connect = |a: &mut App, code| match a.key(KeyEvent::from(code)) {
+            Effect::Connect(s) => Some(s.map(|s| s.label())),
+            _ => None,
+        };
+        let mut a = app(ThemeName::ModernDark);
+        a.servers = vec![
+            (Server::new("me@nas", "2222", "").unwrap(), true),
+            (Server::new("web", "", "").unwrap(), false),
+        ];
+        press(&mut a, "c");
+        insta::assert_snapshot!("connect", render(&mut a, 80, 24));
+        assert_eq!(connect(&mut a, KeyCode::Enter), Some(None));
+        press(&mut a, "c↓");
+        assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("me@nas:2222".into())));
+        // Typing searches, and offers what was typed as a new server.
+        press(&mut a, "cWE");
+        insta::assert_snapshot!("connect-search", render(&mut a, 80, 24));
+        assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("web".into())));
+        press(&mut a, "cQ@new:2200");
+        assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("Q@new:2200".into())));
+        press(&mut a, "cQ@new:2200↓\n");
+        assert!(render(&mut a, 80, 24).contains("Port      2200"));
+        assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("Q@new:2200".into())));
+        // Tab chooses sudo, and a server keeps what was used the last time.
+        a.servers[1].0.sudo = true;
+        press(&mut a, "c↓↓");
+        insta::assert_snapshot!("connect-sudo", render(&mut a, 80, 24));
+        let sudo = |a: &mut App| match a.key(KeyEvent::from(KeyCode::Enter)) {
+            Effect::Connect(Some(s)) => Some(s.sudo),
+            _ => None,
+        };
+        assert_eq!(sudo(&mut a), Some(true));
+        press(&mut a, "c↓↓\t");
+        assert_eq!(sudo(&mut a), Some(false));
+        press(&mut a, "c↓\t");
+        assert_eq!(sudo(&mut a), Some(true));
+        press(&mut a, "cq@new↓\n↓↓↓ x");
+        assert_eq!(sudo(&mut a), Some(true));
+        // Esc first clears the search and then closes.
+        press(&mut a, "cxyz\u{1b}");
+        assert!(a.popup.is_some());
+        press(&mut a, "\u{1b}");
+        assert!(a.popup.is_none());
+        press(&mut a, "c↓↓↓↓\n");
+        // Without a name nothing happens but an explanation.
+        assert_eq!(connect(&mut a, KeyCode::Enter), None);
+        press(&mut a, "me@db↓22↓~/.ssh/key");
+        insta::assert_snapshot!("other-server", render(&mut a, 80, 24));
+        assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("me@db:22".into())));
     }
 
     #[test]

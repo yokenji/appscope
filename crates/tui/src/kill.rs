@@ -1,6 +1,5 @@
 //! Stopping things, always after the user confirmed it.
 
-use std::fs;
 use std::io;
 use std::process::Command;
 
@@ -203,18 +202,6 @@ fn signal_one(t: Target, force: bool) -> io::Result<()> {
         Err(rustix::io::Errno::SRCH) => Ok(()),
         other => Ok(other?),
     }
-}
-
-/// User names from `/etc/passwd`.
-pub fn users() -> std::collections::HashMap<u32, String> {
-    let text = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    text.lines()
-        .filter_map(|l| {
-            let mut f = l.split(':');
-            let name = f.next()?;
-            Some((f.nth(1)?.parse().ok()?, name.to_owned()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

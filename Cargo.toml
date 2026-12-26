@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/common", "crates/collector", "crates/daemon", "crates/tui"]
+members = ["crates/common", "crates/collector", "crates/daemon", "crates/helper", "crates/tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,3 +11,12 @@ appscope-common = { path = "crates/common" }
 appscope-collector = { path = "crates/collector" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+
+# Sent to a server on every connection, so small matters.
+[profile.helper]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

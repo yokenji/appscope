@@ -146,9 +146,10 @@ fn apps(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Line::styled("·", t.dimmed())
             });
-            // Without the service nobody counts, which is not the same as zero.
+            // Not counted is not the same as zero.
+            let known = !live || e.live.is_none_or(|i| app.snapshot.apps[i].net_known);
             let traffic = |n| {
-                if app.snapshot.full {
+                if known {
                     number(n, Metric::Net)
                 } else {
                     Line::styled("?", t.dimmed())
@@ -233,43 +234,48 @@ fn apps(f: &mut Frame, app: &mut App, area: Rect) {
     app.hits.extend(drawn.into_iter().map(|(i, r)| (r, Hit::Row(i))));
 }
 
-pub fn scope_name(s: Option<Scope>) -> &'static str {
+/// How to call the machine on screen.
+fn here(server: bool) -> &'static str {
+    if server { "itself" } else { "this PC" }
+}
+
+pub fn scope_name(s: Option<Scope>, server: bool) -> &'static str {
     match s {
         Some(Scope::Internet) => "internet",
         Some(Scope::Lan) => "network",
-        Some(Scope::Local) => "this PC",
+        Some(Scope::Local) => here(server),
         None => "",
     }
 }
 
 /// Who can connect to an open port.
-pub fn reach_text(reach: Reach, published: Option<u16>) -> String {
+pub fn reach_text(reach: Reach, published: Option<u16>, server: bool) -> String {
     let who = match reach {
-        Reach::ThisPc => "only this PC",
-        Reach::Docker => "only Docker containers",
-        Reach::Network => "the network",
+        Reach::ThisPc => format!("only {}", here(server)),
+        Reach::Docker => "only Docker containers".into(),
+        Reach::Network => "the network".into(),
     };
     match published {
         Some(port) => format!("{who}, as port {port}"),
-        None => who.to_owned(),
+        None => who,
     }
 }
 
-fn reach_line(t: &Theme, reach: Reach, published: Option<u16>) -> Line<'static> {
+fn reach_line(t: &Theme, reach: Reach, published: Option<u16>, server: bool) -> Line<'static> {
     let style = match reach {
         Reach::Network => Style::new().fg(t.warn),
         _ => t.dimmed(),
     };
-    Line::styled(reach_text(reach, published), style)
+    Line::styled(reach_text(reach, published, server), style)
 }
 
-pub fn kind_name(kind: LinkKind) -> &'static str {
+pub fn kind_name(kind: LinkKind, server: bool) -> &'static str {
     match kind {
         LinkKind::Wifi => "Wi-Fi",
         LinkKind::Ethernet => "cable",
         LinkKind::Vpn => "VPN",
         LinkKind::Docker => "Docker",
-        LinkKind::ThisPc => "this PC",
+        LinkKind::ThisPc => here(server),
         LinkKind::Other => "virtual",
     }
 }
@@ -283,7 +289,12 @@ fn network(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme.clone();
     let rows = app.port_rows();
     let open = app.open_ports;
-    let mut head = heading(app, if open { "Open ports" } else { "Apps by port" }, rows.len());
+    let list_name = match (open, &app.server) {
+        (true, _) => "Open ports",
+        (false, Some(_)) => "Apps by port, TCP only",
+        (false, None) => "Apps by port",
+    };
+    let mut head = heading(app, list_name, rows.len());
     if app.snapshot.missed_net > 0 {
         let text = format!("  ! {} not counted", bytes(app.snapshot.missed_net));
         head.push_span(Span::styled(text, Style::new().fg(t.warn)));
@@ -329,8 +340,8 @@ fn network(f: &mut Frame, app: &mut App, area: Rect) {
                 name(&t, &r.app, running),
                 Line::raw(cut(&port, port_width as usize)),
                 match r.reach.filter(|_| open) {
-                    Some(reach) => reach_line(&t, reach, r.published),
-                    None => Line::styled(scope_name(r.scope), t.dimmed()),
+                    Some(reach) => reach_line(&t, reach, r.published, app.server.is_some()),
+                    None => Line::styled(scope_name(r.scope, app.server.is_some()), t.dimmed()),
                 },
                 number(r.traffic.received),
                 number(r.traffic.sent),
@@ -346,6 +357,12 @@ fn network(f: &mut Frame, app: &mut App, area: Rect) {
     if lines.is_empty() {
         let text = match (&app.no_service, app.search.is_empty()) {
             (_, true) if open => "No open ports found",
+            _ if app.server.as_ref().is_some_and(|s| s.as_root()) && app.search.is_empty() => {
+                "No TCP traffic at the moment"
+            }
+            _ if app.server.is_some() && app.search.is_empty() => {
+                "No TCP traffic of your own apps; connect with sudo to see the others"
+            }
             (Some(_), _) => "Traffic per app needs the AppScope service",
             (None, true) => "No traffic at the moment",
             (None, false) => "Nothing matches your search",

@@ -2,7 +2,8 @@
 source: crates/tui/src/ui/mod.rs
 expression: "render(&mut a, 120, 36)"
 ---
-" AppScope     Apps    Network    Disk    System                                           Live  Today  7 days  30 days  "
+" AppScope                                                                                                               "
+"   Apps    Network    Disk    System                                                      Live  Today  7 days  30 days  "
 " Google Chrome   1 Overview  2 Processes  3 Network  4 Files  5 Space                                                   "
 "╭ Processes 5   CPU 4.3%   memory 4.1G ────────────────────────────────────────────────────────────────────────────────╮"
 "│ PROCESS                                           PID      USER         CPU    MEM  READ/s  WRITE/s  FILES STATE     │"
@@ -11,7 +12,6 @@ expression: "render(&mut a, 120, 36)"
 "│ ├─▾ chrome  /opt/Google Chrome/bin --type=render… 4102     alice       0.9%   840M       ·        ·    122 sleeping  │"
 "│ │ └── chrome  /opt/Google Chrome/bin --type=rend… 4104     alice       0.9%   840M       ·        ·    124 sleeping  │"
 "│ └── chrome  /opt/Google Chrome/bin --type=render… 4103     alice       0.9%   840M       ·        ·    123 sleeping  │"
-"│                                                                                                                      │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"

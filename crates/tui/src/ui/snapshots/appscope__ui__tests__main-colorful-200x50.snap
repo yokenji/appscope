@@ -2,7 +2,8 @@
 source: crates/tui/src/ui/mod.rs
 expression: "render(&mut app(theme), w, h)"
 ---
-" AppScope   1 Apps  2 Network  3 Disk  4 System                                                                                                                           Live  Today  7 days  30 days  "
+" AppScope                                                                                                                                                                                               "
+" 1 Apps  2 Network  3 Disk  4 System                                                                                                                                      Live  Today  7 days  30 days  "
 "╭ CPU 61.1% ─────────────────────────────────────╮╭ Memory 34G/62G ────────────────────────────────╮╭ Network 2.1M/s ────────────────────────────────╮╭ Disk 11.2M/s ──────────────────────────────────╮"
 "│                ⢀⣤⣴⣤⡀           ⣠⣾⣿⣿⣦⡀          ││ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀ ││ ↓ 1.9M  ⣠⣴⣶⣿⣿⣿⣿⣷⣶⣤⣀                ⢀⣠⣤⣶⣾⣿⣿⣿⣷⣶⣦ ││ R 977K  ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ │"
 "│               ⣰⣿⣿⣿⣿⣿⣦         ⣴⣿⣿⣿⣿⣿⣷⡄         ││ swap ⣿⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀  2.0G ││         ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣤⣀        ⢀⣀⣤⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ ││         ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ │"
@@ -49,6 +50,5 @@ expression: "render(&mut app(theme), w, h)"
 "│                                                                                                                                                                                                      │"
 "│                                                                                                                                                                                                      │"
 "│                                                                                                                                                                                                      │"
-"│                                                                                                                                                                                                      │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
-" / search  Enter details  f files  → expand  k stop  s sort  t range  T theme  ? help  q quit                                                                                                           "
+" / search  Enter details  f files  → expand  k stop  s sort  t range  T theme  ? help  c connect  q quit                                                                                                "

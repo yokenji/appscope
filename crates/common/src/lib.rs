@@ -99,8 +99,6 @@ pub struct Snapshot {
     pub seq: u64,
     pub system: System,
     pub apps: Vec<App>,
-    /// False when traffic per app is unavailable because the service is not running.
-    pub full: bool,
     /// Bytes the kernel could not attribute since the service started.
     pub missed_net: u64,
     pub missed_disk: u64,
@@ -117,6 +115,8 @@ pub struct App {
     /// False when disk numbers of some processes could not be read.
     pub disk_known: bool,
     pub net: Traffic,
+    /// False when nobody counts the traffic of some of its processes.
+    pub net_known: bool,
     pub processes: Vec<Proc>,
     pub ports: Vec<Port>,
     pub connections: Vec<Connection>,

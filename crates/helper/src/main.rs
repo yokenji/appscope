@@ -1,0 +1,92 @@
+//! Runs on a server for as long as someone watches it over SSH. Its file is
+//! removed as soon as it has started, it only reads, and it opens no port.
+
+use std::io::{self, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use std::{fs, process, thread};
+
+use appscope_collector::sampler::Sampler;
+use appscope_collector::sockets::Sockets;
+use appscope_common::Snapshot;
+use appscope_common::protocol::{self, READY, Request, Response};
+
+/// The screen asks every second. Without questions the connection is dead, even
+/// when the server has not noticed that yet.
+const ALONE: Duration = Duration::from_secs(60);
+const AT_MOST_EVERY: Duration = Duration::from_millis(500);
+const MAX_REQUEST: u32 = 64 << 10;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        // Only proves that this server can run it.
+        ["--check"] => {}
+        ["--serve", dir] => {
+            // A running program does not need its file any more.
+            remove(&PathBuf::from(dir));
+            // An error means that the other side left.
+            let _ = serve();
+        }
+        _ => {
+            eprintln!("AppScope starts this by itself, see: appscope --ssh");
+            process::exit(2);
+        }
+    }
+}
+
+/// Removes our own file and its folder, and nothing else.
+fn remove(dir: &std::path::Path) {
+    if let Ok(me) = std::env::current_exe()
+        && me.parent() == Some(dir)
+    {
+        let _ = fs::remove_file(me);
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn serve() -> io::Result<()> {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let start = Instant::now();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(5));
+            let asked = Duration::from_secs(ASKED.load(Ordering::Relaxed));
+            if start.elapsed().saturating_sub(asked) > ALONE {
+                process::exit(0);
+            }
+        }
+    });
+    let mut input = BufReader::new(io::stdin().lock());
+    let mut output = io::stdout().lock();
+    writeln!(output, "{READY}")?;
+    output.flush()?;
+
+    let mut sampler = Sampler::new(vec![
+        "/usr/share/applications".into(),
+        "/usr/local/share/applications".into(),
+    ]);
+    let sockets = Sockets::default();
+    let mut last: Option<(Instant, Snapshot)> = None;
+    loop {
+        let request: Request = protocol::read(&mut input, Some(MAX_REQUEST))?;
+        ASKED.store(start.elapsed().as_secs(), Ordering::Relaxed);
+        let answer = match request {
+            Request::Hello { .. } => Response::Hello {
+                version: protocol::VERSION,
+            },
+            Request::Snapshot => {
+                let snapshot = match last.take() {
+                    Some((at, s)) if at.elapsed() < AT_MOST_EVERY => (at, s),
+                    _ => (Instant::now(), sampler.sample(Some(&sockets)).0),
+                };
+                last = Some(snapshot.clone());
+                Response::Snapshot(Box::new(snapshot.1))
+            }
+            Request::Users => Response::Users(appscope_collector::users()),
+            _ => Response::Error("not available for a server".into()),
+        };
+        protocol::write(&mut output, &answer)?;
+    }
+}

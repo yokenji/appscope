@@ -144,7 +144,9 @@ fn serve(shared: &Shared, mut stream: UnixStream) -> io::Result<()> {
 fn answer(shared: &Shared, request: Request) -> Response {
     let history = || shared.history.lock().expect("a thread panicked");
     let result = match request {
-        Request::Hello { .. } | Request::Snapshot => return Response::Error("unexpected request".into()),
+        Request::Hello { .. } | Request::Snapshot | Request::Users => {
+            return Response::Error("unexpected request".into());
+        }
         Request::History { since } => history().totals(unix_time(), since).map(Response::History),
         Request::AppHistory { app, since, points } => history()
             .app(unix_time(), &app, since.max(0), points)

@@ -8,9 +8,11 @@ use appscope_common::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use crate::ask::{Answer, Question};
 use crate::files::{Files, Row};
 use crate::gpu::{Gpu, GpuUse};
 use crate::kill::{self, Action, Choice, Target};
+use crate::remote::Server;
 use crate::search;
 use crate::sort::{Col, List, Sorting, Value};
 use crate::source::{Command, Update, Wanted};
@@ -88,12 +90,54 @@ pub enum Popup {
         choices: Vec<(List, Col)>,
         selected: usize,
     },
+    Connect {
+        search: String,
+        selected: usize,
+        /// As changed by the user; otherwise as it was the last time.
+        sudo: Option<bool>,
+    },
+    /// A server that is in no list: name, port and key file.
+    OtherServer {
+        fields: [String; 3],
+        /// After the fields comes the choice for sudo.
+        field: usize,
+        sudo: bool,
+        error: Option<String>,
+    },
+    /// A connection is being made, and what ssh said last.
+    Connecting {
+        name: String,
+        said: String,
+    },
+    Question {
+        name: String,
+        said: String,
+        question: Question,
+        answer: Answer,
+        yes: bool,
+    },
+    Message {
+        title: String,
+        text: String,
+    },
     Kill {
         title: String,
         warning: Option<&'static str>,
         choices: Vec<Choice>,
         selected: usize,
     },
+}
+
+/// A line in the list of servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    ThisPc,
+    /// A server, and whether it was used before.
+    Known(Server, bool),
+    /// What the user typed, when no server is called that.
+    Typed(Server),
+    /// Asks for a port and key too.
+    Other,
 }
 
 /// Something on screen that can be clicked.
@@ -124,6 +168,11 @@ pub enum Effect {
     Quit,
     /// Needs the terminal for a password first.
     Sudo(Action),
+    /// Watch this server, or this PC.
+    Connect(Option<Server>),
+    /// For the question of ssh.
+    Answer(Answer),
+    CancelConnecting,
 }
 
 /// One line in a list: an app, or one of its processes.
@@ -211,6 +260,14 @@ pub struct App {
     pub space: HashMap<AppId, (Instant, Vec<Item>)>,
     measuring: Option<AppId>,
     pub no_service: Option<String>,
+    /// The server on screen; `None` is this PC.
+    pub server: Option<Server>,
+    /// Servers to choose from, and whether they were used before.
+    pub servers: Vec<(Server, bool)>,
+    /// The server that was watched before, to go back to it easily.
+    pub previous: Option<Server>,
+    /// Set when the connection to the server is over.
+    pub ended: Option<String>,
 
     pub theme_name: ThemeName,
     pub theme: Theme,
@@ -254,6 +311,40 @@ pub struct App {
     pub save_theme: bool,
 }
 
+/// The lines of the connect window: everything, or what matches the search.
+pub fn places(servers: &[(Server, bool)], search: &str) -> Vec<Place> {
+    let typed = search.trim();
+    let search = typed.to_lowercase();
+    let matches = |name: &str| {
+        let name = name.to_lowercase();
+        search.split_whitespace().all(|word| name.contains(word))
+    };
+    let mut out = Vec::new();
+    if matches("This PC") {
+        out.push(Place::ThisPc);
+    }
+    let found = servers.iter().filter(|(s, _)| matches(&s.label()));
+    out.extend(found.map(|(s, used)| Place::Known(s.clone(), *used)));
+    if let Ok(typed) = Server::typed(typed)
+        && !servers.iter().any(|(s, _)| s.label() == typed.label())
+    {
+        out.push(Place::Typed(typed));
+    }
+    out.push(Place::Other);
+    out
+}
+
+impl Place {
+    /// Logs in as root, so sudo changes nothing.
+    pub fn root(&self) -> bool {
+        matches!(self, Self::Known(s, _) | Self::Typed(s) if s.host.starts_with("root@"))
+    }
+
+    pub fn sudo(&self) -> bool {
+        matches!(self, Self::Known(s, _) if s.sudo)
+    }
+}
+
 impl App {
     pub fn new(theme: ThemeName) -> Self {
         Self {
@@ -276,6 +367,10 @@ impl App {
             space: HashMap::new(),
             measuring: None,
             no_service: None,
+            server: None,
+            servers: Vec::new(),
+            previous: None,
+            ended: None,
             theme_name: theme,
             theme: Theme::new(theme),
             view: View::Apps,
@@ -304,12 +399,18 @@ impl App {
             toast: None,
             stopping: None,
             hits: Vec::new(),
-            users: kill::users(),
+            users: appscope_collector::users().into_iter().collect(),
             commands: Vec::new(),
             wanted: Wanted::default(),
             sent: false,
             save_theme: false,
         }
+    }
+
+    /// Nothing of this PC may be shown for a server.
+    pub fn watch_server(&mut self, server: Server) {
+        self.users.clear();
+        self.server = Some(server);
     }
 
     // ---- data ----
@@ -358,6 +459,8 @@ impl App {
                 self.space.insert(app, (Instant::now(), items));
             }
             Update::Killed(action, result) => self.killed(action, result),
+            Update::Ended(why) => self.ended = Some(why),
+            Update::Users(list) => self.users = list.into_iter().collect(),
         }
     }
 
@@ -594,7 +697,7 @@ impl App {
             Col::Name => r.app.id.as_str().into(),
             Col::Port => u64::from(r.port).into(),
             Col::Where if self.open_ports => r.reach.map_or(Value::Unknown, |r| (r as u64).into()),
-            Col::Where => scope_name(r.scope).into(),
+            Col::Where => scope_name(r.scope, self.server.is_some()).into(),
             Col::Down => r.traffic.received.into(),
             Col::Up => r.traffic.sent.into(),
             _ => r.traffic.total().into(),
@@ -777,6 +880,10 @@ impl App {
     pub fn key(&mut self, key: KeyEvent) -> Effect {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
+                KeyCode::Char('c') if self.asking() => {
+                    self.popup = None;
+                    Effect::CancelConnecting
+                }
                 KeyCode::Char('c') => Effect::Quit,
                 KeyCode::Char('u') if self.searching => {
                     self.set_search(String::new());
@@ -815,6 +922,8 @@ impl App {
             return Effect::None;
         }
         match key.code {
+            // On a server this only leaves the server.
+            KeyCode::Char('q' | 'd') if self.server.is_some() => return Effect::Connect(None),
             KeyCode::Char('q') => return Effect::Quit,
             KeyCode::Char('?') | KeyCode::F(1) => self.popup = Some(Popup::Help),
             KeyCode::Char('T') => {
@@ -822,6 +931,7 @@ impl App {
                     before: self.theme_name,
                 })
             }
+            KeyCode::Char('c') => self.ask_server(),
             KeyCode::Char('b') => self.focus_next(),
             KeyCode::Esc if self.focus.is_some() => self.focus = None,
             KeyCode::Char('/') => {
@@ -1057,6 +1167,104 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q' | 's') => self.popup = None,
                 _ => {}
             },
+            Some(Popup::Connect {
+                search,
+                selected,
+                sudo,
+            }) => {
+                let list = places(&self.servers, search);
+                let last = list.len() - 1;
+                let place = list.into_iter().nth(*selected).unwrap_or(Place::Other);
+                match code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                        *sudo = None;
+                    }
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(last);
+                        *sudo = None;
+                    }
+                    KeyCode::Tab => *sudo = Some(!sudo.unwrap_or(place.sudo())),
+                    KeyCode::Enter => {
+                        let sudo = sudo.unwrap_or(place.sudo());
+                        let typed = std::mem::take(search);
+                        self.popup = None;
+                        match place {
+                            Place::ThisPc => return Effect::Connect(None),
+                            Place::Known(server, _) | Place::Typed(server) => {
+                                return Effect::Connect(Some(Server { sudo, ..server }));
+                            }
+                            Place::Other => {
+                                let fields = match Server::typed(&typed) {
+                                    Ok(s) => [
+                                        s.host,
+                                        s.port.map_or_else(String::new, |p| p.to_string()),
+                                        String::new(),
+                                    ],
+                                    Err(_) => [typed, String::new(), String::new()],
+                                };
+                                self.popup = Some(Popup::OtherServer {
+                                    fields,
+                                    field: 0,
+                                    sudo,
+                                    error: None,
+                                });
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) => {
+                        search.push(c);
+                        (*selected, *sudo) = (0, None);
+                    }
+                    KeyCode::Backspace => {
+                        search.pop();
+                        (*selected, *sudo) = (0, None);
+                    }
+                    KeyCode::Esc if !search.is_empty() => {
+                        search.clear();
+                        (*selected, *sudo) = (0, None);
+                    }
+                    KeyCode::Esc => self.popup = None,
+                    _ => {}
+                }
+            }
+            Some(Popup::OtherServer {
+                fields,
+                field,
+                sudo,
+                error,
+            }) => match code {
+                KeyCode::Up | KeyCode::BackTab => *field = field.saturating_sub(1),
+                KeyCode::Down | KeyCode::Tab => *field = (*field + 1).min(fields.len()),
+                KeyCode::Enter => match Server::new(&fields[0], &fields[1], &fields[2]) {
+                    Ok(server) => {
+                        let server = Server {
+                            sudo: *sudo,
+                            ..server
+                        };
+                        self.popup = None;
+                        return Effect::Connect(Some(server));
+                    }
+                    Err(e) => *error = Some(e.to_string()),
+                },
+                KeyCode::Esc => self.popup = None,
+                // The last line is not text but yes or no.
+                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if *field == fields.len() => {
+                    *sudo = !*sudo;
+                }
+                KeyCode::Backspace => {
+                    if let Some(text) = fields.get_mut(*field) {
+                        text.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(text) = fields.get_mut(*field) {
+                        text.push(c);
+                        *error = None;
+                    }
+                }
+                _ => {}
+            },
             Some(Popup::Themes { before }) => {
                 let before = *before;
                 let n = ThemeName::ALL.len();
@@ -1075,6 +1283,41 @@ impl App {
                         self.popup = None;
                     }
                     _ => {}
+                }
+            }
+            Some(Popup::Connecting { .. }) => {
+                if code == KeyCode::Esc {
+                    self.popup = None;
+                    return Effect::CancelConnecting;
+                }
+            }
+            Some(Popup::Question {
+                question,
+                answer,
+                yes,
+                ..
+            }) => match code {
+                KeyCode::Esc => {
+                    self.popup = None;
+                    return Effect::CancelConnecting;
+                }
+                KeyCode::Enter if question.yes_or_no => {
+                    let word = if *yes { "yes" } else { "no" };
+                    return Effect::Answer(Answer::new(word.into()));
+                }
+                KeyCode::Enter => return Effect::Answer(std::mem::take(answer)),
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab if question.yes_or_no => *yes = !*yes,
+                KeyCode::Backspace => {
+                    answer.pop();
+                }
+                KeyCode::Char(c) if !question.yes_or_no && answer.len() + 4 <= answer.capacity() => {
+                    answer.push(c);
+                }
+                _ => {}
+            },
+            Some(Popup::Message { .. }) => {
+                if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                    self.popup = None;
                 }
             }
             Some(Popup::Help) | None => self.popup = None,
@@ -1183,13 +1426,15 @@ impl App {
         }
     }
 
-    fn set_theme(&mut self, name: ThemeName) {
+    pub fn set_theme(&mut self, name: ThemeName) {
         self.theme_name = name;
         self.theme = Theme::new(name);
     }
 
     fn set_range(&mut self, r: Range) {
-        if self.no_service.is_some() && r != Range::Live {
+        if self.server.is_some() && r != Range::Live {
+            self.say("For a server there is only live data".into(), true);
+        } else if self.no_service.is_some() && r != Range::Live {
             self.say("History needs the AppScope service".into(), true);
         } else {
             self.range = r;
@@ -1215,6 +1460,10 @@ impl App {
 
     /// Finds out how much disk space an app takes, unless that is known.
     fn measure(&mut self, id: &AppId) {
+        // The folders on this PC say nothing about a server.
+        if self.server.is_some() {
+            return;
+        }
         let fresh = |(at, _): &(Instant, _)| at.elapsed() < SPACE_FRESH;
         if self.measuring(id) || self.space.get(id).is_some_and(fresh) {
             return;
@@ -1247,7 +1496,60 @@ impl App {
         }
     }
 
+    // ---- connecting ----
+
+    fn asking(&self) -> bool {
+        matches!(
+            self.popup,
+            Some(Popup::Connecting { .. } | Popup::Question { .. })
+        )
+    }
+
+    pub fn connecting(&mut self, name: String) {
+        let said = String::new();
+        self.popup = Some(Popup::Connecting { name, said });
+    }
+
+    pub fn ssh_said(&mut self, text: String) {
+        if let Some(Popup::Connecting { said, .. } | Popup::Question { said, .. }) = &mut self.popup {
+            *said = text;
+        }
+    }
+
+    pub fn ssh_asks(&mut self, name: String, question: Question) {
+        let said = match &mut self.popup {
+            Some(Popup::Connecting { said, .. }) => std::mem::take(said),
+            _ => String::new(),
+        };
+        self.popup = Some(Popup::Question {
+            name,
+            said,
+            question,
+            // Never grows, because that would leave copies behind.
+            answer: Answer::new(String::with_capacity(1024)),
+            yes: false,
+        });
+    }
+
+    pub fn message(&mut self, title: String, text: String) {
+        self.popup = Some(Popup::Message { title, text });
+    }
+
+    fn ask_server(&mut self) {
+        let now = self.server.as_ref().or(self.previous.as_ref());
+        let selected = now.and_then(|s| self.servers.iter().position(|(o, _)| o.same(s)));
+        self.popup = Some(Popup::Connect {
+            search: String::new(),
+            sudo: None,
+            selected: selected.map_or(0, |i| i + 1),
+        });
+    }
+
     fn ask_kill(&mut self) {
+        if self.server.is_some() {
+            self.say("Stopping apps on a server is not possible yet".into(), true);
+            return;
+        }
         let (id, pid) = match (&self.detail, self.current()) {
             // The process may belong to another app that this one started.
             (Some((_, Tab::Processes)), _) if self.proc_selected.is_some() => {

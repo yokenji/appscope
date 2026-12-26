@@ -2,13 +2,14 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
-use super::widgets::{panel, scrollbar, title};
-use crate::app::{App, Popup};
-use crate::theme::ThemeName;
+use super::widgets::{cut, cut_start, panel, scrollbar, title};
+use crate::app::{App, Place, Popup, places};
+use crate::remote::clean;
+use crate::theme::{Theme, ThemeName};
 
 const HELP: &[(&str, &str)] = &[
     ("/", "Search by name, command, user, PID or :port"),
@@ -25,10 +26,11 @@ const HELP: &[(&str, &str)] = &[
     ("s  S", "Choose the column to sort by; reverse the order"),
     ("t", "Live, today, 7 days or 30 days"),
     ("1 2 3 4", "On the main screen: Apps, Network, Disk, System"),
+    ("c", "Connect to a server"),
     ("T", "Choose a theme"),
     ("Space", "Pause"),
     ("Esc", "Back, or clear the search"),
-    ("q", "Quit"),
+    ("q", "On a server: back to this PC; otherwise quit"),
     ("", ""),
     (
         "Mouse",
@@ -39,6 +41,38 @@ const HELP: &[(&str, &str)] = &[
 /// The lines for choices, above the empty line and the hint.
 fn sort_room(screen: Rect) -> usize {
     (screen.height as usize).saturating_sub(4).max(1)
+}
+
+/// The same, with the search line on top and a line about sudo.
+fn connect_room(screen: Rect) -> usize {
+    sort_room(screen).saturating_sub(3).max(1)
+}
+
+/// Whether the helper runs as root, and the key that changes it.
+fn sudo_line(t: &Theme, on: bool, root: bool, key: &str) -> Line<'static> {
+    if root {
+        return Line::styled("as root: you see the apps of all users", t.dimmed());
+    }
+    let (mark, what, color) = if on {
+        ("[x] with SUDO", ": you see the apps of all users", t.accent)
+    } else {
+        ("[ ] without sudo", ": you only see your own apps", t.warn)
+    };
+    let mut line = Line::from(vec![
+        Span::styled(mark, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled(what, Style::new().fg(color)),
+    ]);
+    if !key.is_empty() {
+        let does = if on { " turns it off" } else { " turns sudo on" };
+        line.push_span(Span::styled(format!("   {key}"), t.strong()));
+        line.push_span(Span::styled(does, t.dimmed()));
+    }
+    line
+}
+
+/// Who asks: ssh and sudo each have their own colour, and say their name too.
+fn asker_color(t: &Theme, sudo: bool) -> Color {
+    if sudo { t.warn } else { t.accent }
 }
 
 pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
@@ -74,6 +108,113 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
             lines.push(Line::styled("↑↓ try   Enter keep   Esc cancel", t.dimmed()));
             ("Theme".to_owned(), lines)
         }
+        Some(Popup::Connect {
+            search,
+            selected,
+            sudo,
+        }) => {
+            let room = connect_room(screen);
+            let skip = (selected + 1).saturating_sub(room);
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("/ ", t.strong()),
+                    Span::raw(cut_start(search, 40)),
+                    Span::styled("▏", Style::new().fg(t.accent)),
+                    Span::styled(
+                        if search.is_empty() {
+                            "type to search, or a new server as user@name:port"
+                        } else {
+                            ""
+                        },
+                        t.dimmed(),
+                    ),
+                ]),
+                Line::raw(""),
+            ];
+            let all = places(&app.servers, search);
+            lines.extend(all.iter().enumerate().skip(skip).take(room).map(|(i, place)| {
+                let (name, note) = match place {
+                    Place::ThisPc => ("This PC".to_owned(), ""),
+                    Place::Known(s, true) => (s.label(), "used before"),
+                    Place::Known(s, false) => (s.label(), "from your SSH config"),
+                    Place::Typed(s) => (s.label(), "connect to this new server"),
+                    Place::Other => ("Other server…".to_owned(), "with a port or key file"),
+                };
+                chosen(i == *selected, &format!("{:<28} {note}", cut(&name, 28)))
+            }));
+            lines.push(Line::raw(""));
+            let place = all.get(*selected);
+            let on = sudo.unwrap_or(place.is_some_and(Place::sudo));
+            lines.push(if matches!(place, Some(Place::ThisPc)) {
+                Line::raw("")
+            } else {
+                sudo_line(t, on, place.is_some_and(Place::root), "Tab")
+            });
+            let esc = if search.is_empty() { "cancel" } else { "clear" };
+            lines.push(Line::styled(
+                format!("↑↓ choose   Enter connect   Esc {esc}"),
+                t.dimmed(),
+            ));
+            ("Connect".to_owned(), lines)
+        }
+        Some(Popup::OtherServer {
+            fields,
+            field,
+            sudo,
+            error,
+        }) => {
+            let labels = [
+                ("Server", "name or user@name"),
+                ("Port", "automatic"),
+                ("Key file", "automatic"),
+            ];
+            let mut lines: Vec<Line> = labels
+                .iter()
+                .zip(fields)
+                .enumerate()
+                .map(|(i, ((label, empty), text))| {
+                    let on = i == *field;
+                    let mut line = vec![Span::styled(
+                        format!("{} {label:<10}", if on { "▸" } else { " " }),
+                        if on { t.strong() } else { t.dimmed() },
+                    )];
+                    // The end of a long path is the part being typed.
+                    let start = text.chars().count().saturating_sub(40);
+                    line.push(Span::raw(text.chars().skip(start).collect::<String>()));
+                    if on {
+                        line.push(Span::styled("▏", Style::new().fg(t.accent)));
+                    }
+                    if text.is_empty() {
+                        line.push(Span::styled(*empty, t.dimmed()));
+                    }
+                    Line::from(line)
+                })
+                .collect();
+            let on = *field == fields.len();
+            let mut last = sudo_line(
+                t,
+                *sudo,
+                fields[0].starts_with("root@"),
+                if on { "Space" } else { "" },
+            );
+            last.spans.insert(
+                0,
+                Span::styled(
+                    format!("{} {:<10}", if on { "▸" } else { " " }, "Sudo"),
+                    if on { t.strong() } else { t.dimmed() },
+                ),
+            );
+            lines.push(last);
+            lines.push(Line::raw(""));
+            if let Some(e) = error {
+                lines.push(Line::styled(format!("! {e}"), Style::new().fg(t.warn)));
+            }
+            lines.push(Line::styled(
+                "↑↓ choose a field   Enter connect   Esc cancel",
+                t.dimmed(),
+            ));
+            ("Other server".to_owned(), lines)
+        }
         Some(Popup::Sort { choices, selected }) => {
             let several = choices.iter().any(|(list, _)| *list != choices[0].0);
             // A long list scrolls to keep the choice in view.
@@ -100,6 +241,70 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
                 t.dimmed(),
             ));
             ("Sort by".to_owned(), lines)
+        }
+        Some(Popup::Connecting { name, said }) => {
+            let mut lines = vec![Line::raw("One moment…")];
+            if !said.is_empty() {
+                lines.push(Line::styled(said.clone(), t.dimmed()));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("Esc cancel", t.dimmed()));
+            (format!("Connecting to {}", cut(name, 40)), lines)
+        }
+        Some(Popup::Question {
+            name,
+            said,
+            question,
+            answer,
+            yes,
+        }) => {
+            let color = asker_color(t, question.sudo);
+            let (badge, what) = match (question.sudo, question.yes_or_no) {
+                (true, _) => (" SUDO ", "  your password on the server, for sudo"),
+                (false, false) => (" SSH ", "  to log in to the server"),
+                (false, true) => (" SSH ", "  has a question"),
+            };
+            let bold = Style::new().fg(color).add_modifier(Modifier::BOLD);
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(badge, bold.add_modifier(Modifier::REVERSED)),
+                    Span::styled(what, bold),
+                ]),
+                Line::raw(""),
+            ];
+            if !said.is_empty() {
+                lines.push(Line::styled(format!("! {said}"), Style::new().fg(t.critical)));
+                lines.push(Line::raw(""));
+            }
+            // Nothing from a server may control the terminal.
+            lines.extend(question.text.lines().map(|l| Line::raw(clean(l))));
+            lines.push(Line::raw(""));
+            if question.yes_or_no {
+                lines.push(chosen(!*yes, "No"));
+                lines.push(chosen(*yes, "Yes"));
+                lines.push(Line::raw(""));
+                lines.push(Line::styled("↑↓ choose   Enter answer   Esc cancel", t.dimmed()));
+            } else {
+                let dots = "•".repeat(answer.chars().count().min(40));
+                lines.push(Line::from(vec![
+                    Span::styled(dots, bold),
+                    Span::styled("▏", bold),
+                ]));
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    "Enter answer   Esc cancel   AppScope does not save it",
+                    t.dimmed(),
+                ));
+            }
+            (format!("Connecting to {}", cut(name, 40)), lines)
+        }
+        Some(Popup::Message { title, text }) => {
+            let lines = vec![
+                Line::raw(text.clone()),
+                Line::raw(""),
+                Line::styled("Enter close", t.dimmed()),
+            ];
+            (title.clone(), lines)
         }
         Some(Popup::Kill {
             title,
@@ -132,7 +337,8 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
         .unwrap_or(0)
         .max(name.chars().count() + 4) as u16
         + 6;
-    let width = width.min(screen.width.saturating_sub(2));
+    // Long texts read better in a narrow window.
+    let width = width.min(screen.width.saturating_sub(2)).min(100);
     let wrapped: u16 = lines
         .iter()
         .map(|l| (l.width() as u16).div_ceil(width.saturating_sub(4).max(1)).max(1))
@@ -152,17 +358,28 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
         t.base()
     };
     f.buffer_mut().set_style(area, base);
-    let inner = panel(f, t, area, title(t, &name, String::new(), None), None);
+    let mut look = t.clone();
+    if let Some(Popup::Question { question, .. }) = &app.popup {
+        look.border = asker_color(t, question.sudo);
+    }
+    let inner = panel(f, &look, area, title(t, &name, String::new(), None), None);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-    if let Some(Popup::Sort { choices, selected }) = &app.popup {
-        let room = sort_room(screen);
+    let list = match &app.popup {
+        Some(Popup::Sort { choices, selected }) => Some((choices.len(), selected, sort_room(screen), 0)),
+        Some(Popup::Connect { search, selected, .. }) => {
+            let count = places(&app.servers, search).len();
+            Some((count, selected, connect_room(screen), 2))
+        }
+        _ => None,
+    };
+    if let Some((count, selected, room, above)) = list {
         let track = Rect {
             x: inner.right() + u16::from(t.frame.is_some()),
             width: 1,
-            height: (room as u16).min(inner.height),
-            ..inner
+            y: inner.y + above,
+            height: (room as u16).min(inner.height.saturating_sub(above)),
         };
         let skip = (selected + 1).saturating_sub(room);
-        scrollbar(f.buffer_mut(), t, track, choices.len(), skip, true);
+        scrollbar(f.buffer_mut(), t, track, count, skip, true);
     }
 }

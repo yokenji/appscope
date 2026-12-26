@@ -86,9 +86,6 @@ impl SystemReader {
                 }
             });
             let physical = Path::new("/sys/class/net").join(&name).join("device").exists();
-            if physical {
-                s.net += rate;
-            }
             self.net.insert(name.clone(), total);
             let kind = links.kind(&name);
             s.interfaces.push(Interface {
@@ -97,6 +94,18 @@ impl SystemReader {
                 kind,
                 rate,
             });
+        }
+
+        // A system in a container, such as LXC, has no card of its own.
+        if !s.interfaces.iter().any(|i| i.physical) {
+            for i in &mut s.interfaces {
+                i.physical = !["lo", "docker", "br-", "veth"]
+                    .iter()
+                    .any(|p| i.name.starts_with(p));
+            }
+        }
+        for i in s.interfaces.iter().filter(|i| i.physical) {
+            s.net += i.rate;
         }
 
         for (name, now) in parse_disks(&text("/proc/diskstats")) {

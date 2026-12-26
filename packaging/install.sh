@@ -1,10 +1,11 @@
 #!/bin/sh
 # Installs AppScope and starts its service. Run it with sudo from your own
-# account, after `cargo build --release`. Safe to run again to update.
+# account, after build.sh. Safe to run again to update.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin="$root/target/release"
+helper="$root/target/x86_64-unknown-linux-musl/helper/appscope-helper"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run this with sudo: sudo $0" >&2
@@ -17,15 +18,17 @@ case $uid in
     exit 1
     ;;
 esac
-for f in appscope appscoped; do
-    if [ ! -x "$bin/$f" ]; then
-        echo "$bin/$f is missing. First run, without sudo: cargo build --release" >&2
+for f in "$bin/appscope" "$bin/appscoped" "$helper"; do
+    if [ ! -x "$f" ]; then
+        echo "$f is missing. First run, without sudo: $root/packaging/build.sh" >&2
         exit 1
     fi
 done
 
 install -m 0755 "$bin/appscope" /usr/local/bin/appscope
 install -m 0755 "$bin/appscoped" /usr/local/bin/appscoped
+# Not for this PC: appscope sends it along to a server.
+install -D -m 0644 "$helper" /usr/local/lib/appscope/appscope-helper-x86_64
 install -D -m 0644 "$root/README.md" /usr/local/share/doc/appscope/README.md
 unit=$(mktemp)
 trap 'rm -f "$unit"' EXIT

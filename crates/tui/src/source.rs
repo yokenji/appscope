@@ -1,7 +1,7 @@
-//! Gets the data in the background: from the service, or directly when it is
-//! not running.
+//! Gets the data in the background: from the service, directly when it is not
+//! running, or from a server.
 
-use std::io::BufReader;
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use appscope_common::protocol::{self, AppTotals, FileUse, HistoryPoint, Request,
 use appscope_common::{App, AppId, Snapshot};
 
 use crate::gpu::{Gpu, GpuReader};
+use crate::remote::{self, Server};
 use crate::space::{self, Item};
 use crate::{demo, kill};
 
@@ -23,6 +24,8 @@ const EVERY: Duration = Duration::from_secs(1);
 const GPU_EVERY: Duration = Duration::from_secs(2);
 const HISTORY_EVERY: Duration = Duration::from_secs(30);
 const RECONNECT_EVERY: Duration = Duration::from_secs(5);
+/// How long to try to reach a server again before giving up.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 const HISTORY_POINTS: u32 = 240;
 
 /// What the screen needs besides the snapshot.
@@ -52,30 +55,43 @@ pub enum Update {
     Files(AppId, Result<Vec<FileUse>, String>),
     Space(AppId, Vec<Item>),
     Killed(kill::Action, Result<(), String>),
+    Users(Vec<(u32, String)>),
+    /// The connection to the server is over, and why.
+    Ended(String),
 }
 
-struct Client(BufReader<UnixStream>);
+/// The service, or the helper on a server.
+struct Client<R, W> {
+    input: R,
+    output: W,
+}
 
-impl Client {
+impl Client<BufReader<UnixStream>, UnixStream> {
     fn connect(socket: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket).context("The AppScope service is not running")?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut client = Self(BufReader::new(stream));
-        let hello = client.ask(&Request::Hello {
-            version: protocol::VERSION,
-        });
-        match hello.context("The AppScope service refused this user")? {
-            Response::Hello {
-                version: protocol::VERSION,
-            } => Ok(client),
-            _ => bail!("The AppScope service has another version; run install.sh again"),
+        let mut client = Self {
+            input: BufReader::new(stream.try_clone()?),
+            output: stream,
+        };
+        if !client.hello().context("The AppScope service refused this user")? {
+            bail!("The AppScope service has another version; run install.sh again");
         }
+        Ok(client)
+    }
+}
+
+impl<R: Read, W: Write> Client<R, W> {
+    /// Whether the other side speaks the same version.
+    fn hello(&mut self) -> Result<bool> {
+        let version = protocol::VERSION;
+        Ok(self.ask(&Request::Hello { version })? == Response::Hello { version })
     }
 
     fn ask(&mut self, request: &Request) -> Result<Response> {
-        protocol::write(self.0.get_mut(), request)?;
-        Ok(protocol::read(&mut self.0, None)?)
+        protocol::write(&mut self.output, request)?;
+        Ok(protocol::read(&mut self.input, None)?)
     }
 }
 
@@ -89,7 +105,7 @@ pub fn start(socket: PathBuf, commands: Receiver<Command>, updates: Sender<Updat
 type Sent = Result<(), std::sync::mpsc::SendError<Update>>;
 
 fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) -> Sent {
-    let mut client: Option<Client> = None;
+    let mut client: Option<Client<_, _>> = None;
     let mut tried: Option<Instant> = None;
     let mut local: Option<Sampler> = None;
     let mut gpu = GpuReader::default();
@@ -171,8 +187,8 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
     }
 }
 
-fn poll(
-    c: &mut Client,
+fn poll<R: Read, W: Write>(
+    c: &mut Client<R, W>,
     wanted: &Wanted,
     history_at: &mut Option<Instant>,
     out: &Sender<Update>,
@@ -211,6 +227,96 @@ fn poll(
         }
     }
     Ok(())
+}
+
+/// Watches a server through a connection that was just made.
+pub fn start_remote(
+    server: Server,
+    link: remote::Link,
+    commands: Receiver<Command>,
+    updates: Sender<Update>,
+) {
+    thread::spawn(move || {
+        let _ = run_remote(&server, link, &commands, &updates);
+    });
+}
+
+fn run_remote(
+    server: &Server,
+    link: remote::Link,
+    commands: &Receiver<Command>,
+    updates: &Sender<Update>,
+) -> Sent {
+    let mut link = Some(link);
+    let mut greeted = false;
+    let mut lost = Instant::now();
+    let mut retry = Instant::now();
+    let mut next = Instant::now();
+    loop {
+        match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            // A server only offers live data.
+            Ok(Command::Want(_) | Command::Measure(_)) => continue,
+            Ok(Command::Kill(action)) => {
+                let no = "not possible on a server".to_owned();
+                updates.send(Update::Killed(action, Err(no)))?;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => next = Instant::now() + EVERY,
+        }
+        if let Some(l) = &mut link {
+            match poll_remote(l, &mut greeted) {
+                Ok(list) => {
+                    for update in list {
+                        updates.send(update)?;
+                    }
+                }
+                Err(_) => {
+                    (link, greeted) = (None, false);
+                    lost = Instant::now();
+                    retry = lost + EVERY * 2;
+                    let text = format!("Lost the connection to {}, trying again…", server.label());
+                    updates.send(Update::Service(Some(text)))?;
+                }
+            }
+        } else if Instant::now() >= retry {
+            match remote::reconnect(server) {
+                Ok(l) => {
+                    link = Some(l);
+                    updates.send(Update::Service(None))?;
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    // After a refusal, trying again could lock the user out.
+                    if remote::refused(&e) || lost.elapsed() >= GIVE_UP_AFTER {
+                        return updates.send(Update::Ended(e));
+                    }
+                    retry = Instant::now() + RECONNECT_EVERY;
+                }
+            }
+        }
+    }
+}
+
+fn poll_remote(link: &mut remote::Link, greeted: &mut bool) -> Result<Vec<Update>> {
+    let mut client = Client {
+        input: &mut link.input,
+        output: &mut link.output,
+    };
+    let mut out = Vec::new();
+    if !*greeted {
+        if !client.hello()? {
+            bail!("the helper has another version");
+        }
+        if let Response::Users(u) = client.ask(&Request::Users)? {
+            out.push(Update::Users(u));
+        }
+        *greeted = true;
+    }
+    if let Response::Snapshot(s) = client.ask(&Request::Snapshot)? {
+        out.push(Update::Snapshot(s));
+    }
+    Ok(out)
 }
 
 fn desktop_dirs() -> Vec<PathBuf> {
