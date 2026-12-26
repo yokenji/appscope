@@ -125,13 +125,18 @@ fn serve(shared: &Shared, mut stream: UnixStream) -> io::Result<()> {
     }
     loop {
         let request = protocol::read(&mut stream, Some(MAX_REQUEST))?;
-        if request == Request::Snapshot {
+        if matches!(request, Request::Snapshot | Request::Latest) {
+            let watching = request == Request::Snapshot;
             let body = {
                 let mut state = shared.state();
-                state.asked_at = Some(Instant::now());
+                if watching {
+                    state.asked_at = Some(Instant::now());
+                }
                 state.snapshot.clone()
             };
-            shared.wake();
+            if watching {
+                shared.wake();
+            }
             match body {
                 Some(body) => protocol::write_raw(&mut stream, &body)?,
                 None => protocol::write(&mut stream, &Response::Error("starting".into()))?,
@@ -147,6 +152,7 @@ fn answer(shared: &Shared, request: Request) -> Response {
     let result = match request {
         Request::Hello { .. }
         | Request::Snapshot
+        | Request::Latest
         | Request::Users
         | Request::FindLogs(_)
         | Request::ReadLog { .. } => {

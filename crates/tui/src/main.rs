@@ -1,5 +1,6 @@
 //! AppScope: what every application on this PC or a server is doing.
 
+mod alerts;
 mod app;
 mod ask;
 mod config;
@@ -17,6 +18,7 @@ mod space;
 mod theme;
 mod tree;
 mod ui;
+mod watch;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,6 +36,7 @@ const USAGE: &str = "AppScope shows what every application on this PC is doing.
 
 Usage: appscope [--ssh SERVER [--port N] [--key FILE] [--sudo [--udp]]] [--demo]
                 [--socket PATH]
+       appscope --alerts
 
   --ssh SERVER    watch a Linux server; nothing is installed there
   --port N        its SSH port, when that is not in your SSH config
@@ -42,6 +45,8 @@ Usage: appscope [--ssh SERVER [--port N] [--key FILE] [--sudo [--udp]]] [--demo]
   --udp           also count UDP there, with a small program in its kernel
   --demo          show made-up data
   --socket PATH   use a service at another place
+  --alerts        no screen, only notifications; the key a turns this on
+                  in the background
 Press ? inside the program for all keys.";
 
 fn main() -> ExitCode {
@@ -62,12 +67,14 @@ fn main() -> ExitCode {
 fn start() -> Result<()> {
     let mut socket = PathBuf::from(protocol::SOCKET);
     let mut demo = false;
+    let mut alerts = false;
     let (mut host, mut port, mut key) = (None, String::new(), String::new());
     let mut rights = remote::Rights::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.len()) {
             ("--demo", _) => demo = true,
+            ("--alerts", _) => alerts = true,
             ("--socket", 1..) => socket = args.next().unwrap_or_default().into(),
             ("--ssh", 1..) => host = args.next(),
             ("--sudo", _) => rights.sudo = true,
@@ -85,6 +92,9 @@ fn start() -> Result<()> {
         bail!("--port, --key, --sudo and --udp belong to --ssh\n\n{USAGE}");
     }
     let config = config::path();
+    if alerts {
+        return watch::run(&socket, config.as_deref());
+    }
     let theme = config
         .as_deref()
         .map_or(theme::ThemeName::ModernDark, config::load);
@@ -130,6 +140,7 @@ impl Start {
         }
         let mut app = App::new(theme);
         app.servers = self.servers();
+        self.alerts(&mut app);
         Session {
             app,
             commands,
@@ -148,11 +159,21 @@ impl Start {
         let mut app = App::new(theme);
         app.watch_server(server.clone());
         app.servers = self.servers();
+        self.alerts(&mut app);
         Session {
             app,
             commands,
             updates,
         }
+    }
+
+    fn alerts(&self, app: &mut App) {
+        app.limits = self
+            .config
+            .as_deref()
+            .and_then(config::limits)
+            .unwrap_or_default();
+        app.told_path = alerts::Told::path().filter(|_| !self.demo);
     }
 
     /// Servers used before, and then the others from the SSH config.
@@ -257,6 +278,12 @@ fn run(
         {
             app.failed(format!("Could not save the theme: {e}"));
         }
+        if std::mem::take(&mut app.save_limits)
+            && let Some(path) = &start.config
+            && let Err(e) = config::save_limits(path, &app.limits)
+        {
+            app.failed(format!("Could not save the limits: {e}"));
+        }
         if std::mem::take(&mut changed) {
             terminal.draw(|f| ui::draw(f, app))?;
         }
@@ -267,10 +294,7 @@ fn run(
             changed = true;
             let effect = match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
-                Event::Mouse(mouse) => {
-                    app.mouse(mouse);
-                    Effect::None
-                }
+                Event::Mouse(mouse) => app.mouse(mouse),
                 _ => Effect::None,
             };
             match effect {
@@ -287,6 +311,20 @@ fn run(
                         session.app.previous = previous;
                         // The rest of the keys were not meant for the new screen.
                         break;
+                    }
+                }
+                Effect::ShowAlerts => app.show_alerts(watch::is_on()),
+                Effect::SwitchAlerts(on) => {
+                    if let Err(e) = watch::switch(on) {
+                        app.failed(format!("Alerts are not changed: {e:#}"));
+                    }
+                    app.show_alerts(watch::is_on());
+                }
+                Effect::TestAlert => {
+                    let text = "This is how AppScope tells you about a problem.";
+                    match watch::notify("Alerts work", text) {
+                        Ok(()) => app.done("Sent: you should see it on your desktop now".into()),
+                        Err(e) => app.failed(format!("{e:#}")),
                     }
                 }
                 Effect::Answer(answer) => {

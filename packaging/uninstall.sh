@@ -7,6 +7,10 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 systemctl disable --now appscoped.service 2>/dev/null || true
+if [ -n "${SUDO_UID:-}" ]; then
+    systemctl --user --machine="$SUDO_UID@.host" disable --now appscope-alerts.service 2>/dev/null || true
+fi
+rm -f /etc/systemd/user/appscope-alerts.service
 rm -f /etc/systemd/system/appscoped.service /usr/local/bin/appscope /usr/local/bin/appscoped
 rm -f /usr/local/share/doc/appscope/README.md /usr/local/lib/appscope/appscope-helper-x86_64
 rmdir /usr/local/lib/appscope 2>/dev/null || true

@@ -17,7 +17,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::app::{App, Hit, Range, Series, Tab, View};
+use crate::app::{App, Hit, Range, Series, Tab, View, count};
 use crate::format::{bytes, percent};
 use crate::remote::clean;
 use crate::theme::{Metric, Theme};
@@ -116,9 +116,21 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         line.push(Span::styled(format!(" @ {name}{sudo}"), style));
     }
     buf.set_line(area.x, area.y, &Line::from(line), area.width);
+    let warn = Style::new().fg(t.warn).add_modifier(Modifier::BOLD);
+    let mut right = area.right().saturating_sub(1);
     if app.paused {
-        let style = Style::new().fg(t.warn).add_modifier(Modifier::BOLD);
-        buf.set_string(area.right().saturating_sub(7), area.y, "PAUSED", style);
+        right = right.saturating_sub(6);
+        buf.set_string(right, area.y, "PAUSED", warn);
+        right = right.saturating_sub(2);
+    }
+    let active = app.told.active();
+    // These alerts are about this PC only.
+    if active > 0 && app.server.is_none() {
+        let text = format!("! {}: a", count(active, "alert", "alerts"));
+        let w = text.len() as u16;
+        right = right.saturating_sub(w);
+        buf.set_string(right, area.y, &text, warn);
+        app.hits.push((Rect::new(right, area.y, w, 1), Hit::Alerts));
     }
     let area = Rect {
         y: area.y + 1,
@@ -483,6 +495,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("T", "theme"),
                 ("?", "help"),
                 ("c", "connect"),
+                ("a", "alerts"),
                 ("q", if server { "back to this PC" } else { "quit" }),
             ]
         };
@@ -496,6 +509,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             "k" | "t" => !server,
             "T" => area.width >= 100,
             "l" => area.width >= 120,
+            "a" => area.width >= 140,
             "End" => area.width >= 100,
             "← →" => app
                 .logs
@@ -522,6 +536,7 @@ mod tests {
     use appscope_common::logs::{LogState, LogUpdate};
 
     use super::*;
+    use crate::alerts::{Alert, Rule, Told};
     use crate::app::Effect;
     use crate::remote::Server;
     use crate::sort::{Col, List};
@@ -600,6 +615,69 @@ mod tests {
             insta::assert_snapshot!(format!("tab-{}", tab.label()), render(&mut a, 120, 36));
             press(&mut a, "\t");
         }
+    }
+
+    fn told() -> Told {
+        let alert = |rule, title: &str, text: &str, active| Alert {
+            rule,
+            about: String::new(),
+            title: title.into(),
+            text: text.into(),
+            at: DEMO_TIME / 1_000_000,
+            active,
+        };
+        Told {
+            alerts: vec![
+                alert(
+                    Rule::Cpu,
+                    "llama-server uses a lot of CPU",
+                    "63% of the whole PC, during the last 5 minutes.",
+                    false,
+                ),
+                alert(
+                    Rule::Disk,
+                    "The disk /home is almost full",
+                    "91% used: 91.0G of 100G.",
+                    true,
+                ),
+            ],
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn alerts_are_shown_and_their_limits_can_be_changed() {
+        let mut a = app(ThemeName::ModernDark);
+        a.zone = jiff::tz::TimeZone::UTC;
+        a.told = told();
+        let text = render(&mut a, 120, 34);
+        assert!(text.lines().next().unwrap().contains("! 1 alert: a"));
+        assert!(matches!(
+            a.key(KeyEvent::from(KeyCode::Char('a'))),
+            Effect::ShowAlerts
+        ));
+        a.show_alerts(false);
+        assert!(render(&mut a, 120, 34).contains("Notifications are off"));
+        assert!(matches!(
+            a.key(KeyEvent::from(KeyCode::Enter)),
+            Effect::SwitchAlerts(true)
+        ));
+        a.show_alerts(true);
+        // Without a chosen app there is no line about one.
+        assert_eq!(a.alert_lines().len(), 7);
+        press(&mut a, "\u{1b}/chrome\n");
+        a.show_alerts(true);
+        press(&mut a, "↓→");
+        assert_eq!((a.limits.get(Rule::Cpu), a.save_limits), (75, true));
+        press(&mut a, "↓↓↓↓↓ ");
+        assert!(a.limits.ignores("Google Chrome"));
+        insta::assert_snapshot!("alerts", render(&mut a, 120, 34));
+        press(&mut a, "↓↓↓");
+        assert!(matches!(a.key(KeyEvent::from(KeyCode::Enter)), Effect::TestAlert));
+        a.told.problem = Some("the service is not running".into());
+        assert!(render(&mut a, 80, 24).contains("Alerts do not work now: the service"));
+        press(&mut a, "a");
+        assert!(a.popup.is_none());
     }
 
     const DEMO_TIME: i64 = 1_700_000_000_000_000;

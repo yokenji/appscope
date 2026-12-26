@@ -126,6 +126,7 @@ apps. Very short TCP connections can be missed. The server needs an Intel or AMD
 | `1`-`4` | On the main screen: Apps, Network, Disk, System |
 | `1`-`6` `Tab` | Inside an app: choose a tab |
 | `c` | Connect to a server |
+| `a` | Alerts, see below |
 | `T` | Choose a theme: Modern dark, Colorful, Minimal |
 | `q` | On a server: disconnect, back to this PC. On this PC: quit |
 | `Space` `?` | Pause, help |
@@ -150,6 +151,26 @@ with an `E`, warnings amber with a `W`. AppScope guesses this from the text, so 
 - You only see what your user may read. On your PC that takes the groups `adm` and `docker`;
   on a server, connect with sudo.
 - Logs can contain private data. AppScope shows them and saves nothing.
+
+## Alerts
+
+AppScope can show a notification on your desktop when something needs attention, also when it is
+closed. This is off at first. Press `a` and then `Enter` to turn it on.
+
+| Alert | Normal limit |
+|---|---|
+| An app uses a lot of CPU | 50% of the PC, on average for 5 minutes |
+| An app uses a lot of memory | 50% of the memory of the PC |
+| An app uses a lot of internet | 20 GB in one day |
+| The memory is almost full | 90% |
+| A disk is almost full | 90% |
+
+In the same window, `←` `→` changes a limit or turns it off, and you can send a test. Select an app
+first to turn off alerts about that app only.
+
+- You get one notification per problem, and at most one an hour for the same problem.
+- Alerts are only about this PC, not about servers.
+- They need the AppScope service and a desktop with notifications, such as KDE or GNOME.
 
 ## Good to know about the numbers
 
@@ -181,14 +202,18 @@ AppScope has two parts:
   user who installed it. That user can then see the apps, commands and file names of all
   users of this PC.
 
-Without the service, AppScope still works, but without traffic per app, file list and history.
+With alerts on, `appscope --alerts` also runs in the background, as you and not as root. It is
+a systemd user service, `appscope-alerts`, and looks at the last measurement every 10 seconds.
+
+Without the service, AppScope still works, but without traffic per app, file list, history and
+alerts.
 
 The service saves the totals per app and port in `/var/lib/appscope/history.db`: per minute for
 48 hours and per hour for 35 days. Commands, addresses, file names and logs are shown but not saved.
 
 AppScope sends nothing to the internet, except over SSH to a server you choose. The servers you
-used (address, port, path of the key, sudo or not) and your theme are saved in
-`~/.config/appscope/config.toml`.
+used (address, port, path of the key, sudo or not), your theme and the limits for alerts are saved
+in `~/.config/appscope/config.toml`. The last alerts are kept in memory until you log out.
 
 ## Problems
 
@@ -196,6 +221,8 @@ used (address, port, path of the key, sudo or not) and your theme are saved in
   If it is not running, look at `systemctl status appscoped` and `journalctl -u appscoped`.
 - **The build stops:** check that all packages above are installed and that `rustc --version`
   shows 1.89 or newer.
+- **No alerts:** press `a` and send a test. If nothing appears, look at
+  `journalctl --user -u appscope-alerts`, and check that "do not disturb" is off.
 - **The counts look wrong:** this checks them against known traffic and files:
   `cargo build --workspace && sudo ./target/debug/appscope-probe`
 

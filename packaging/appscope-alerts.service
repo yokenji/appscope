@@ -1,0 +1,23 @@
+# Runs as you, not as root. Turned on and off with the key a in appscope.
+[Unit]
+Description=AppScope alerts: desktop notifications about apps, memory and disks
+Documentation=file:/usr/local/share/doc/appscope/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=/usr/local/bin/appscope
+
+[Service]
+ExecStart=/usr/local/bin/appscope --alerts
+# It ends by itself after an update, to start the new version.
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=64M
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=graphical-session.target

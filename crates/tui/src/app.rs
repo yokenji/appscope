@@ -1,6 +1,7 @@
 //! The state of the screen and what every key does. Knows nothing of drawing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use appscope_common::logs::LogTarget;
@@ -9,6 +10,7 @@ use appscope_common::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use crate::alerts::{Limits, Rule, Told};
 use crate::ask::{Answer, Question};
 use crate::files::{Files, Row};
 use crate::gpu::{Gpu, GpuUse};
@@ -31,6 +33,7 @@ const SETTLE_SPACE: Duration = Duration::from_millis(1500);
 const SPACE_FRESH: Duration = Duration::from_secs(300);
 const FORCE_AFTER: Duration = Duration::from_secs(3);
 const MAX_LOG_PIDS: usize = 200;
+const READ_ALERTS_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -121,6 +124,11 @@ pub enum Popup {
         answer: Answer,
         yes: bool,
     },
+    Alerts {
+        /// Whether notifications are on.
+        on: bool,
+        selected: usize,
+    },
     Message {
         title: String,
         text: String,
@@ -131,6 +139,16 @@ pub enum Popup {
         choices: Vec<Choice>,
         selected: usize,
     },
+}
+
+/// A line in the window for alerts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertLine {
+    Switch,
+    Limit(Rule),
+    /// Whether this app may give alerts.
+    App(String),
+    Test,
 }
 
 /// A line in the list of servers.
@@ -153,6 +171,7 @@ pub enum Hit {
     Tab(Tab),
     Sort(List, Col),
     Row(usize),
+    Alerts,
 }
 
 /// The scrollbar of a table that does not fit, set while drawing.
@@ -178,6 +197,10 @@ pub enum Effect {
     /// For the question of ssh.
     Answer(Answer),
     CancelConnecting,
+    /// Look whether alerts are on, and show their window.
+    ShowAlerts,
+    SwitchAlerts(bool),
+    TestAlert,
 }
 
 /// One line in a list: an app, or one of its processes.
@@ -315,6 +338,14 @@ pub struct App {
     sent: bool,
     /// Set when the choice should be written to the config file.
     pub save_theme: bool,
+
+    pub limits: Limits,
+    pub save_limits: bool,
+    /// The alerts of the background program, and where it leaves them.
+    pub told: Told,
+    pub told_path: Option<PathBuf>,
+    told_read: Option<Instant>,
+    pub zone: jiff::tz::TimeZone,
 }
 
 /// The lines of the connect window: everything, or what matches the search.
@@ -415,6 +446,12 @@ impl App {
             wanted: Wanted::default(),
             sent: false,
             save_theme: false,
+            limits: Limits::default(),
+            save_limits: false,
+            told: Told::default(),
+            told_path: None,
+            told_read: None,
+            zone: jiff::tz::TimeZone::system(),
         }
     }
 
@@ -509,6 +546,14 @@ impl App {
     /// Things that happen by themselves. True when the screen changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = self.toast.take_if(|(_, _, at)| at.elapsed() > TOAST).is_some();
+        if let Some(path) = &self.told_path
+            && self.told_read.is_none_or(|t| t.elapsed() >= READ_ALERTS_EVERY)
+        {
+            self.told_read = Some(Instant::now());
+            let told = Told::read(path);
+            changed |= told != self.told;
+            self.told = told;
+        }
         if let Some((_, targets, at)) = &mut self.stopping {
             targets.retain(|t| t.pid != std::process::id() && t.alive());
             if targets.is_empty() {
@@ -958,6 +1003,7 @@ impl App {
                 })
             }
             KeyCode::Char('c') => self.ask_server(),
+            KeyCode::Char('a') => return Effect::ShowAlerts,
             KeyCode::Char('b') => self.focus_next(),
             KeyCode::Esc if self.focus.is_some() => self.focus = None,
             KeyCode::Char('/') if self.on_logs_tab() => self.searching = true,
@@ -1216,6 +1262,9 @@ impl App {
     }
 
     fn popup_key(&mut self, code: KeyCode) -> Effect {
+        if matches!(self.popup, Some(Popup::Alerts { .. })) {
+            return self.alerts_key(code);
+        }
         match &mut self.popup {
             Some(Popup::Kill {
                 choices, selected, ..
@@ -1405,7 +1454,7 @@ impl App {
                     self.popup = None;
                 }
             }
-            Some(Popup::Help) | None => self.popup = None,
+            Some(Popup::Help | Popup::Alerts { .. }) | None => self.popup = None,
         }
         Effect::None
     }
@@ -1419,9 +1468,66 @@ impl App {
         self.say(text, true);
     }
 
-    pub fn mouse(&mut self, m: MouseEvent) {
+    pub fn done(&mut self, text: String) {
+        self.say(text, false);
+    }
+
+    // ---- alerts ----
+
+    /// Opens the window, or shows there whether alerts are on now.
+    pub fn show_alerts(&mut self, on: bool) {
+        let selected = match self.popup {
+            Some(Popup::Alerts { selected, .. }) => selected,
+            _ => 0,
+        };
+        self.told_read = None;
+        self.popup = Some(Popup::Alerts { on, selected });
+    }
+
+    pub fn alert_lines(&self) -> Vec<AlertLine> {
+        let mut out = vec![AlertLine::Switch];
+        out.extend(Rule::ALL.map(AlertLine::Limit));
+        // The apps of a server have nothing to do with these alerts.
+        let page = self.detail.as_ref().map(|(app, _)| app.clone());
+        if let Some(app) = page.or_else(|| self.picked()).filter(|_| self.server.is_none()) {
+            out.push(AlertLine::App(app.id));
+        }
+        out.push(AlertLine::Test);
+        out
+    }
+
+    fn alerts_key(&mut self, code: KeyCode) -> Effect {
+        let lines = self.alert_lines();
+        let Some(Popup::Alerts { on, selected }) = &mut self.popup else {
+            return Effect::None;
+        };
+        let line = lines[(*selected).min(lines.len() - 1)].clone();
+        let change = matches!(
+            code,
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+        );
+        match (code, line) {
+            (KeyCode::Up, _) => *selected = selected.saturating_sub(1),
+            (KeyCode::Down | KeyCode::Tab, _) => *selected = (*selected + 1).min(lines.len() - 1),
+            (KeyCode::Esc | KeyCode::Char('q' | 'a'), _) => self.popup = None,
+            (_, AlertLine::Switch) if change => return Effect::SwitchAlerts(!*on),
+            (KeyCode::Left | KeyCode::Right, AlertLine::Limit(rule)) => {
+                self.limits.step(rule, code == KeyCode::Right);
+                self.save_limits = true;
+            }
+            (_, AlertLine::App(app)) if change => {
+                self.limits.switch_app(&app);
+                self.save_limits = true;
+            }
+            (KeyCode::Enter | KeyCode::Char(' '), AlertLine::Test) => return Effect::TestAlert,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    pub fn mouse(&mut self, m: MouseEvent) -> Effect {
         if self.popup.is_some() {
-            return;
+            return Effect::None;
         }
         let at = Position::new(m.column, m.row);
         match m.kind {
@@ -1445,7 +1551,8 @@ impl App {
                 self.focus = None;
                 self.pulling = self.bars.iter().find(|b| b.track.contains(at)).copied();
                 if let Some(bar) = self.pulling {
-                    return self.pull(bar, m.row);
+                    self.pull(bar, m.row);
+                    return Effect::None;
                 }
                 let hit = self
                     .hits
@@ -1485,11 +1592,13 @@ impl App {
                         self.open_detail();
                     }
                     Some(Hit::Row(i)) => self.pick_row(i),
+                    Some(Hit::Alerts) => return Effect::ShowAlerts,
                     None => {}
                 }
             }
             _ => {}
         }
+        Effect::None
     }
 
     fn set_search(&mut self, s: String) {
@@ -1775,7 +1884,7 @@ pub fn sorted(app: &appscope_common::App) -> Vec<&Proc> {
 }
 
 /// Midnight in the user's own time zone.
-fn today() -> i64 {
+pub fn today() -> i64 {
     let now = jiff::Zoned::now();
     now.start_of_day()
         .map_or_else(|_| now.timestamp(), |d| d.timestamp())

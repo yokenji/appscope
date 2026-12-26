@@ -35,7 +35,11 @@ trap 'rm -f "$unit"' EXIT
 sed "s/@UID@/$uid/" "$root/packaging/appscoped.service" >"$unit"
 install -m 0644 "$unit" /etc/systemd/system/appscoped.service
 
+# Off until it is turned on in appscope.
+install -D -m 0644 "$root/packaging/appscope-alerts.service" /etc/systemd/user/appscope-alerts.service
+
 systemctl daemon-reload
+systemctl --user --machine="$uid@.host" daemon-reload 2>/dev/null || true
 systemctl enable --quiet appscoped.service
 systemctl restart appscoped.service
 sleep 2

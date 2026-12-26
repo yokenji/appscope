@@ -11,7 +11,7 @@ use crate::{AppId, DiskIo, Proto, Scope, Snapshot, Traffic};
 
 pub const SOCKET: &str = "/run/appscope/appscope.sock";
 /// Increase on every change to the messages or shared types.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// The line after which the helper on a server speaks this protocol.
 pub const READY: &str = "APPSCOPE-READY";
 const MAX_MESSAGE: u32 = 64 << 20;
@@ -23,6 +23,8 @@ pub enum Request {
         version: u32,
     },
     Snapshot,
+    /// The last snapshot, without measuring more often because of it.
+    Latest,
     /// Totals per app and port since a Unix time in seconds.
     History {
         since: i64,

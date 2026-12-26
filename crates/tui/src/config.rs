@@ -1,8 +1,10 @@
-//! Remembers the chosen theme and the servers used before in `~/.config/appscope/config.toml`.
+//! Remembers the theme, the servers used before and the limits for alerts in
+//! `~/.config/appscope/config.toml`.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+use crate::alerts::{Limits, Rule};
 use crate::remote::{Rights, Server};
 use crate::theme::ThemeName;
 
@@ -86,6 +88,44 @@ pub fn remember(path: &Path, server: &Server) -> io::Result<()> {
     write(path, &table)
 }
 
+/// `None` when the file cannot be read, for example because it is being written.
+pub fn limits(path: &Path) -> Option<Limits> {
+    let mut out = Limits::default();
+    let text = match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(out),
+        text => text.ok().filter(|t| !t.is_empty())?,
+    };
+    let table: toml::Table = text.parse().ok()?;
+    let Some(alerts) = table.get("alerts") else {
+        return Some(out);
+    };
+    for rule in Rule::ALL {
+        if let Some(limit) = alerts.get(rule.key()).and_then(|v| v.as_integer()) {
+            out.set(rule, limit.clamp(0, 100_000) as u32);
+        }
+    }
+    let ignore = alerts.get("ignore").and_then(|v| v.as_array());
+    out.ignore = ignore
+        .into_iter()
+        .flatten()
+        .filter_map(|v| Some(v.as_str()?.to_owned()))
+        .collect();
+    Some(out)
+}
+
+pub fn save_limits(path: &Path, limits: &Limits) -> io::Result<()> {
+    let mut alerts = toml::Table::new();
+    for rule in Rule::ALL {
+        alerts.insert(rule.key().into(), i64::from(limits.get(rule)).into());
+    }
+    if !limits.ignore.is_empty() {
+        alerts.insert("ignore".into(), limits.ignore.clone().into());
+    }
+    let mut table = table(path);
+    table.insert("alerts".into(), alerts.into());
+    write(path, &table)
+}
+
 fn write(path: &Path, table: &toml::Table) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -120,6 +160,16 @@ mod tests {
         }
         assert_eq!(servers(&path), [root, nas]);
         assert_eq!(load(&path), ThemeName::Minimal);
+        assert_eq!(limits(&path), Some(Limits::default()));
+        let mut mine = Limits::default();
+        mine.set(Rule::Disk, 0);
+        mine.set(Rule::Internet, 7);
+        mine.switch_app("shop <1>");
+        save_limits(&path, &mine).unwrap();
+        assert_eq!(limits(&path), Some(mine));
+        assert_eq!((load(&path), servers(&path).len()), (ThemeName::Minimal, 2));
+        fs::write(&path, "").unwrap();
+        assert_eq!(limits(&path), None);
         fs::remove_dir_all(dir).unwrap();
     }
 }

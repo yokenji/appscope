@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use super::widgets::{cut, cut_start, panel, scrollbar, title};
-use crate::app::{App, Place, Popup, places};
+use crate::app::{AlertLine, App, Place, Popup, places};
 use crate::remote::{Rights, clean};
 use crate::theme::{Theme, ThemeName};
 
@@ -28,6 +28,7 @@ const HELP: &[(&str, &str)] = &[
     ("t", "Live, today, 7 days or 30 days"),
     ("1 2 3 4", "On the main screen: Apps, Network, Disk, System"),
     ("c", "Connect to a server"),
+    ("a", "Alerts: notifications on your desktop, and their limits"),
     ("T", "Choose a theme"),
     ("Space", "Pause"),
     ("Esc", "Back, or clear the search"),
@@ -79,6 +80,78 @@ fn rights_line(t: &Theme, rights: Rights, root: bool, key: &str) -> Line<'static
 /// Who asks: ssh and sudo each have their own colour, and say their name too.
 fn asker_color(t: &Theme, sudo: bool) -> Color {
     if sudo { t.warn } else { t.accent }
+}
+
+const LAST_ALERTS: usize = 4;
+
+/// The limits, and what was told last.
+fn alerts(app: &App, on: bool, selected: usize) -> Vec<Line<'static>> {
+    let t = &app.theme;
+    let mut out = Vec::new();
+    let all = app.alert_lines();
+    let selected = selected.min(all.len() - 1);
+    for (i, line) in all.iter().enumerate() {
+        let (name, value) = match line {
+            AlertLine::Switch if on => (
+                "[x] Notifications are ON".to_owned(),
+                "also when AppScope is closed".into(),
+            ),
+            AlertLine::Switch => ("[ ] Notifications are off".into(), "Enter turns them on".into()),
+            AlertLine::Limit(rule) => (rule.label().into(), rule.text(app.limits.get(*rule))),
+            AlertLine::App(app_id) => {
+                let ignored = app.limits.ignores(app_id);
+                let value = if ignored { "never" } else { "yes" };
+                (format!("Alerts about {}", cut(app_id, 18)), value.into())
+            }
+            AlertLine::Test => ("Send a test notification".into(), String::new()),
+        };
+        let mut style = Style::new().fg(t.text);
+        if matches!(line, AlertLine::Switch) {
+            let color = if on { t.accent } else { t.warn };
+            style = style.fg(color).add_modifier(Modifier::BOLD);
+        }
+        if i == selected {
+            style = style.fg(t.accent).bg(t.selected).add_modifier(Modifier::BOLD);
+        }
+        let sign = if i == selected { "▸" } else { " " };
+        // Only what the arrows change gets arrows.
+        let value = match line {
+            AlertLine::Limit(_) | AlertLine::App(_) if i == selected => format!("← {value} →"),
+            _ => format!("  {value}  "),
+        };
+        out.push(Line::styled(format!("{sign} {name:<33}{value:<33}"), style));
+        if matches!(line, AlertLine::Switch) {
+            out.push(Line::raw(""));
+        }
+    }
+    out.push(Line::raw(""));
+    if let Some(p) = app.told.problem.as_ref().filter(|_| on) {
+        let text = format!("! Alerts do not work now: {}", clean(p));
+        out.push(Line::styled(text, Style::new().fg(t.warn)));
+        out.push(Line::raw(""));
+    }
+    for a in app.told.alerts.iter().rev().take(LAST_ALERTS) {
+        let at = jiff::Timestamp::from_second(a.at).unwrap_or_default();
+        let at = at.to_zoned(app.zone.clone()).strftime("%a %H:%M").to_string();
+        let (sign, style) = if a.active {
+            ("!", Style::new().fg(t.warn))
+        } else {
+            (" ", t.dimmed())
+        };
+        out.push(Line::styled(
+            format!("{sign} {at}  {}", cut(&clean(&a.title), 56)),
+            style,
+        ));
+        out.push(Line::styled(
+            format!("             {}", cut(&clean(&a.text), 56)),
+            t.dimmed(),
+        ));
+    }
+    if !app.told.alerts.is_empty() {
+        out.push(Line::raw(""));
+    }
+    out.push(Line::styled("↑↓ choose   ← → change   Esc close", t.dimmed()));
+    out
 }
 
 pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
@@ -308,6 +381,9 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
                 ));
             }
             (format!("Connecting to {}", cut(name, 40)), lines)
+        }
+        Some(Popup::Alerts { on, selected }) => {
+            ("Alerts for this PC".to_owned(), alerts(app, *on, *selected))
         }
         Some(Popup::Message { title, text }) => {
             let lines = vec![

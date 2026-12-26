@@ -92,13 +92,13 @@ impl LogsFound {
 }
 
 /// The service, or the helper on a server.
-struct Client<R, W> {
+pub struct Client<R, W> {
     input: R,
     output: W,
 }
 
 impl Client<BufReader<UnixStream>, UnixStream> {
-    fn connect(socket: &Path) -> Result<Self> {
+    pub fn connect(socket: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket).context("The AppScope service is not running")?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -120,7 +120,7 @@ impl<R: Read, W: Write> Client<R, W> {
         Ok(self.ask(&Request::Hello { version })? == Response::Hello { version })
     }
 
-    fn ask(&mut self, request: &Request) -> Result<Response> {
+    pub fn ask(&mut self, request: &Request) -> Result<Response> {
         protocol::write(&mut self.output, request)?;
         Ok(protocol::read(&mut self.input, None)?)
     }
