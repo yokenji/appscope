@@ -21,6 +21,7 @@ mod space;
 mod theme;
 mod tree;
 mod ui;
+mod usage;
 mod watch;
 
 use std::path::PathBuf;

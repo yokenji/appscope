@@ -6,6 +6,7 @@ mod logs;
 mod popup;
 mod servers;
 mod system;
+mod usage;
 pub mod widgets;
 
 pub use lists::scope_name;
@@ -83,6 +84,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if app.on_servers() {
         app.side_files = false;
         servers::page(f, app, body);
+    } else if app.on_usage() {
+        app.side_files = false;
+        usage::page(f, app, body);
     } else {
         app.side_files = false;
         app.follow_selection();
@@ -456,9 +460,9 @@ fn two_graphs(
 
 /// What to leave out first when the line with keys is too long. The other keys
 /// always stay, such as `?`, which shows them all.
-const LEAVE_OUT: [&str; 23] = [
-    "a", "T", "→", "l", "f", "b", "t", "s", "c", "o", "Space", "End", "← →", "→ ←", "n", "k", "/", "-", "+",
-    "1-6 Tab", "↑↓", "Enter", "Esc",
+const LEAVE_OUT: [&str; 24] = [
+    "r", "a", "T", "→", "l", "f", "b", "t", "s", "c", "o", "Space", "End", "← →", "→ ←", "n", "k", "/", "-",
+    "+", "1-6 Tab", "↑↓", "Enter", "Esc",
 ];
 
 fn footer(f: &mut Frame, app: &App, area: Rect) {
@@ -502,6 +506,24 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Esc", "back to the list"),
                 ("s", "sort"),
                 ("?", "help"),
+            ]
+        } else if app.on_usage() {
+            &[
+                ("Esc", "back"),
+                ("↑↓", "select"),
+                ("→ ←", "open"),
+                (
+                    "f",
+                    if app.usage.largest {
+                        "folders"
+                    } else {
+                        "largest files"
+                    },
+                ),
+                ("r", "read again"),
+                ("s", "sort"),
+                ("?", "help"),
+                ("q", "quit"),
             ]
         } else if app.on_servers() {
             &[
@@ -557,6 +579,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("l", "logs"),
                 ("→", "expand"),
                 ("o", "open ports"),
+                ("u", "what fills the disk"),
                 ("n", names),
                 ("b", "scroll boxes"),
                 ("k", "stop"),
@@ -577,6 +600,9 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             ]
         };
         let useful = keys.iter().filter(|(key, _)| match *key {
+            "Esc" | "f" if app.on_usage() => true,
+            "→ ←" | "r" if app.on_usage() => !app.usage.largest,
+            "u" => app.view == View::Disk && !server,
             "Esc" => app.focus.is_some() || app.detail.is_some() || app.selected_key.is_some(),
             "b" => boxes,
             "o" => app.view == View::Network,
@@ -1272,6 +1298,53 @@ mod tests {
         press(&mut a, "↓");
         let screen = render(&mut a, 120, 30);
         assert!(screen.contains("Limited data") && screen.contains("Network no service"));
+    }
+
+    #[test]
+    fn shows_what_fills_the_disk() {
+        let mut a = app(ThemeName::ModernDark);
+        press(&mut a, "3");
+        assert!(render(&mut a, 80, 24).contains("u what fills the disk"));
+        // With a single disk it starts at once.
+        press(&mut a, "u");
+        let reads = |a: &mut App| {
+            let all = a.take_commands().into_iter();
+            all.filter(|c| matches!(c, Command::Usage(m) if m == "/")).count()
+        };
+        assert_eq!(reads(&mut a), 1);
+        assert!(render(&mut a, 80, 24).contains("Reading…"));
+        let done = || Update::Usage("/".into(), crate::usage::Progress::Ready(Box::new(demo::usage())));
+        a.update(done());
+        render(&mut a, 80, 24);
+        for keys in ["↓", "→", "↓", "→", "↓", "→"] {
+            press(&mut a, keys);
+            render(&mut a, 80, 24);
+        }
+        assert!(render(&mut a, 80, 24).contains("f largest files"));
+        for (w, h) in [(80, 24), (130, 30)] {
+            insta::assert_snapshot!(format!("usage-{w}x{h}"), render(&mut a, w, h));
+        }
+        // Nothing here can stop, delete or open an app.
+        press(&mut a, "klnotb ");
+        assert!(a.popup.is_none() && a.detail.is_none() && a.on_usage());
+        press(&mut a, "f");
+        insta::assert_snapshot!("usage-largest", render(&mut a, 80, 24));
+        press(&mut a, "fr");
+        assert_eq!(reads(&mut a), 1);
+        a.update(done());
+        for theme in ThemeName::ALL {
+            a.set_theme(theme);
+            for (w, h) in [(56, 16), (60, 20), (109, 18), (400, 100)] {
+                render(&mut a, w, h);
+            }
+        }
+        press(&mut a, "\u{1b}");
+        assert!(!a.on_usage() && a.view == View::Disk);
+        // It is still known, so it is not read again.
+        press(&mut a, "u");
+        assert_eq!(reads(&mut a), 0);
+        press(&mut a, "3");
+        assert!(!a.on_usage());
     }
 
     #[test]

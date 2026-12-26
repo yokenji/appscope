@@ -23,6 +23,7 @@ use crate::logs::Reading;
 use crate::names::Lookup;
 use crate::remote::{self, Server};
 use crate::space::{self, Item};
+use crate::usage;
 use crate::{demo, kill};
 
 const EVERY: Duration = Duration::from_secs(1);
@@ -65,6 +66,8 @@ impl Wanted {
 pub enum Command {
     Want(Wanted),
     Measure(Box<App>),
+    /// Read what fills the file system mounted here.
+    Usage(String),
     Kill(kill::Action),
 }
 
@@ -87,6 +90,7 @@ pub enum Update {
     /// What apps asked for, and what the network says.
     Names(Vec<(IpAddr, Vec<String>)>),
     Name(IpAddr, String),
+    Usage(String, usage::Progress),
     /// The connection to the server is over, and why.
     Ended(String),
 }
@@ -231,6 +235,11 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
                         let _ = updates.send(Update::Space(app.id, items));
                     }
                 });
+                continue;
+            }
+            Ok(Command::Usage(mount)) => {
+                let updates = updates.clone();
+                thread::spawn(move || usage::read(&mount, &updates));
                 continue;
             }
             Ok(Command::Kill(action)) => {
@@ -410,7 +419,7 @@ fn follow_remote(
                 wanted = w;
                 continue;
             }
-            Ok(Command::Measure(_)) => continue,
+            Ok(Command::Measure(_) | Command::Usage(_)) => continue,
             Ok(Command::Kill(action)) => {
                 let started = match link {
                     _ if job.is_some() => Err("something else is still stopping or restarting".into()),
@@ -591,6 +600,12 @@ pub fn start_demo(commands: Receiver<Command>, updates: Sender<Update>) {
                 }
                 Ok(Command::Measure(app)) => {
                     let _ = updates.send(Update::Space(app.id, demo::space()));
+                }
+                Ok(Command::Usage(mount)) => {
+                    let _ = updates.send(Update::Usage(
+                        mount,
+                        usage::Progress::Ready(Box::new(demo::usage())),
+                    ));
                 }
                 Ok(Command::Kill(action)) => {
                     let _ = updates.send(Update::Killed(action, Err("this is only a demo".into())));

@@ -16,6 +16,8 @@ pub enum List {
     Processes,
     Files,
     Space,
+    /// What fills the disks.
+    Usage,
     Interfaces,
     /// The interfaces one app uses.
     Links,
@@ -38,6 +40,7 @@ impl List {
             Self::TopProcesses | Self::Processes => "Processes",
             Self::Files => "Files",
             Self::Space => "Space",
+            Self::Usage => "Folders",
             Self::Interfaces | Self::Links => "Interfaces",
             Self::Disks => "Disks",
             Self::FileSystems => "Disk space",
@@ -57,7 +60,7 @@ impl List {
             | Self::Links
             | Self::Files => Col::Total,
             Self::Processes => Col::Started,
-            Self::Space => Col::Size,
+            Self::Space | Self::Usage => Col::Size,
             Self::Disks => Col::Busy,
             Self::FileSystems => Col::Used,
             // The lines stay where they are while the numbers change.
@@ -102,6 +105,7 @@ pub enum Col {
     Resent,
     State,
     OpenFiles,
+    Files,
     Busiest,
 }
 
@@ -139,6 +143,7 @@ impl Col {
             Self::Resent => "sent again",
             Self::State => "state",
             Self::OpenFiles => "open files",
+            Self::Files => "number of files",
             Self::Busiest => "busiest app",
         }
     }

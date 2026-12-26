@@ -27,6 +27,7 @@ use crate::space::Item;
 use crate::theme::{Theme, ThemeName};
 use crate::tree::{self, ProcKey, ProcRow, Tree};
 use crate::ui::scope_name;
+use crate::usage::Disks;
 
 const KEEP_SAMPLES: usize = 600;
 const TOAST: Duration = Duration::from_secs(5);
@@ -324,6 +325,8 @@ pub struct App {
     side_app: Option<(AppId, Instant)>,
     pub space: HashMap<AppId, (Instant, Vec<Item>)>,
     measuring: Option<AppId>,
+    /// The page about what fills the disks.
+    pub usage: Disks,
     pub no_service: Option<String>,
     /// The server on screen; `None` is this PC.
     pub server: Option<Server>,
@@ -457,6 +460,7 @@ impl App {
             side_app: None,
             space: HashMap::new(),
             measuring: None,
+            usage: Disks::default(),
             no_service: None,
             server: None,
             server_root: false,
@@ -576,6 +580,7 @@ impl App {
             }
             Update::Killed(action, result) => self.killed(action, result),
             Update::Ended(why) => self.ended = Some(why),
+            Update::Usage(mount, progress) => self.usage.update(mount, progress),
             Update::Names(found) => self.names.asked(found),
             Update::Name(address, name) => self.names.looked_up(address, name),
             Update::Users(list, me) => {
@@ -1003,9 +1008,11 @@ impl App {
             self.select_file(i);
         } else if self.on_processes_tab() {
             self.select_process(i);
+        } else if self.on_usage() {
+            self.select_usage(i);
         } else if self.on_servers() {
             self.select_server(i);
-        } else if self.detail.is_some() || self.view == View::System {
+        } else if self.detail.is_some() || self.view == View::System || self.on_usage() {
             self.detail_selected = i;
         } else {
             self.selected = i;
@@ -1064,6 +1071,9 @@ impl App {
         {
             return effect;
         }
+        if self.on_usage() && self.usage_key(key.code) {
+            return Effect::None;
+        }
         match key.code {
             // On a server this only leaves the server.
             KeyCode::Char('q' | 'd') if self.server.is_some() => return Effect::Connect(None),
@@ -1083,6 +1093,7 @@ impl App {
                 self.say(format!("Connections now show {what}"), false);
             }
             KeyCode::Char('b') => self.focus_next(),
+            KeyCode::Char('u') => self.show_usage(),
             KeyCode::Esc if self.focus.is_some() => self.focus = None,
             KeyCode::Char('/') if self.on_logs_tab() => self.searching = true,
             KeyCode::Char('/') => {
@@ -1217,6 +1228,78 @@ impl App {
         }
     }
 
+    // ---- the page about what fills the disks ----
+
+    pub fn on_usage(&self) -> bool {
+        self.usage.on && self.view == View::Disk && self.detail.is_none() && self.server.is_none()
+    }
+
+    fn show_usage(&mut self) {
+        if self.server.is_some() {
+            self.say("This only works for the disks of this PC".into(), false);
+            return;
+        }
+        self.detail = None;
+        self.set_view(View::Disk);
+        self.usage.on = true;
+        self.usage_from_top();
+        // With one disk there is nothing to choose.
+        if self.usage.rows.len() == 1 && !self.usage.largest {
+            self.usage_key(KeyCode::Right);
+        }
+    }
+
+    fn usage_from_top(&mut self) {
+        (self.detail_selected, self.detail_offset) = (0, 0);
+        self.usage.select(None);
+        self.follow_usage();
+    }
+
+    /// Prepares the lines to draw and keeps the same one selected.
+    pub fn follow_usage(&mut self) {
+        let disks = &self.snapshot.system.filesystems;
+        if let Some(i) = self.usage.prepare(disks, &self.sorting) {
+            self.detail_selected = i;
+        }
+    }
+
+    fn select_usage(&mut self, i: usize) {
+        self.detail_selected = i.min(self.usage.rows.len().saturating_sub(1));
+        self.usage.select(Some(self.detail_selected));
+    }
+
+    /// Whether the key was for this page. Nothing here stops or deletes.
+    fn usage_key(&mut self, code: KeyCode) -> bool {
+        let start = match code {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => {
+                let (at, start) = self.usage.fold(self.detail_selected, code);
+                self.select_usage(at);
+                start
+            }
+            KeyCode::Char('r') => self.usage.again(self.detail_selected),
+            KeyCode::Char('f') => {
+                self.usage.largest = !self.usage.largest;
+                self.usage_from_top();
+                None
+            }
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('u') => {
+                self.usage.on = false;
+                self.usage_from_top();
+                None
+            }
+            // This searches for an app, in the list behind this page.
+            KeyCode::Char('/') => {
+                self.usage.on = false;
+                return false;
+            }
+            // About apps, and there are none on this page.
+            KeyCode::Char('k' | 'l' | 'n' | 'o' | 't' | 'b' | ' ') | KeyCode::Delete => None,
+            _ => return false,
+        };
+        self.commands.extend(start.map(Command::Usage));
+        true
+    }
+
     // ---- the page with servers ----
 
     pub fn on_servers(&self) -> bool {
@@ -1323,8 +1406,9 @@ impl App {
             }
             KeyCode::Esc | KeyCode::Backspace => self.search_for(String::new()),
             // About apps, and there are none on this page.
-            KeyCode::Char('k' | 'f' | 'l' | 'n' | 'o' | 't' | 'b' | ' ') | KeyCode::Left | KeyCode::Right => {
-            }
+            KeyCode::Char('k' | 'f' | 'l' | 'n' | 'o' | 't' | 'b' | 'u' | ' ')
+            | KeyCode::Left
+            | KeyCode::Right => {}
             _ => return None,
         }
         Some(Effect::None)
@@ -1485,10 +1569,12 @@ impl App {
             self.select_server(self.fleet_selected.saturating_add_signed(step));
         } else if let Some(list) = self.focus {
             self.scroll_by(list, step);
-        } else if self.detail.is_some() || self.view == View::System {
+        } else if self.detail.is_some() || self.view == View::System || self.on_usage() {
             // Drawing limits it to the length of the list.
             self.detail_selected = self.detail_selected.saturating_add_signed(step);
-            if self.on_files_tab() {
+            if self.on_usage() {
+                self.select_usage(self.detail_selected);
+            } else if self.on_files_tab() {
                 self.select_file(self.detail_selected);
             } else if self.on_processes_tab() {
                 self.select_process(self.detail_selected);
@@ -1865,6 +1951,13 @@ impl App {
                             self.fold_process(KeyCode::Enter);
                         }
                     }
+                    Some(Hit::Row(i)) if self.on_usage() => {
+                        let again = i == self.detail_selected;
+                        self.select_usage(i);
+                        if again {
+                            self.usage_key(KeyCode::Enter);
+                        }
+                    }
                     Some(Hit::Row(i)) if self.on_servers() => {
                         let again = i == self.fleet_selected;
                         self.select_server(i);
@@ -1899,6 +1992,9 @@ impl App {
 
     /// The picked app stays picked, to see it from another side.
     fn set_view(&mut self, v: View) {
+        if std::mem::take(&mut self.usage.on) {
+            self.usage_from_top();
+        }
         if self.view != v {
             self.view = v;
             self.scroll.clear();

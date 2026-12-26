@@ -39,7 +39,7 @@ pub fn measure(app: &App, home: &Path, cancel: &AtomicBool) -> Vec<Item> {
     out
 }
 
-fn run(program: &str, args: &[&str]) -> Option<String> {
+pub fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
@@ -149,7 +149,7 @@ fn container(id: &str, cancel: &AtomicBool) -> Vec<Item> {
 }
 
 /// Docker prints decimal units such as `48.5MB`.
-fn docker_size(text: &str) -> Option<u64> {
+pub fn docker_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let split = text.find(|c: char| c.is_ascii_alphabetic())?;
     let factor = match &text[split..] {

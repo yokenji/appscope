@@ -145,6 +145,7 @@ connections can be missed. The server needs an Intel or AMD processor.
 | `Esc` | One step back: close the page, back to the whole PC, clear the search |
 | `Enter` | Open the app: overview, processes, network, files, disk space, logs |
 | `o` | Open ports of the whole PC, and who can reach them |
+| `u` | What fills the disk, folder by folder |
 | `f` | Files the app opens, reads and writes, as a tree |
 | `n` | Connections: show names, such as `github.com`, or IP addresses |
 | `l` | Logs of the app, see below |
@@ -164,6 +165,21 @@ connections can be missed. The server needs an Intel or AMD processor.
 
 The mouse works too: click rows, tabs and column titles, scroll, and pull the scrollbars.
 A list that does not fit gets a scrollbar at its right side.
+
+## What fills the disk
+
+Press `u` to see your disks. Choose one and press `Enter`. AppScope then reads all folders, and that
+can take a minute on a large disk. You can do something else in AppScope in the meantime.
+
+- `→` and `←` open and close a folder. The largest is on top.
+- `f` shows the 500 largest files of the disks you opened, and `f` again goes back to the folders.
+- `r` reads the disk again, for example after you deleted something.
+- The line at the top shows the full path of the selected folder or file.
+- **Docker** shows its images, volumes, containers and build cache, as Docker itself tells it.
+- **Not visible to you** is space in folders that need admin rights. Open that line to see which.
+
+AppScope only looks here: it can't delete or change anything on this page. It works for the disks of
+this PC, not for servers.
 
 ## Logs
 

@@ -14,6 +14,7 @@ pub mod records;
 pub mod sampler;
 pub mod sockets;
 pub mod system;
+pub mod usage;
 
 /// The names of the user IDs in `/etc/passwd`.
 pub fn users() -> Vec<(u32, String)> {

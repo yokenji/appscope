@@ -3,6 +3,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use appscope_collector::usage::{Amount, Found, Node};
 use appscope_common::logs::{Level, LogLine, LogSource, LogState, LogUpdate};
 use appscope_common::protocol::{AppTotals, FileOps, FileUse, HistoryPoint, PortTotals};
 use appscope_common::*;
@@ -10,6 +11,7 @@ use appscope_common::*;
 use crate::fleet::{Health, State};
 use crate::remote::Server;
 use crate::space::Item;
+use crate::usage::Usage;
 
 fn app(kind: AppKind, id: &str, pid: u32, count: u32, cpu: f32, mem_mb: u64) -> App {
     let processes = (0..count)
@@ -95,6 +97,50 @@ fn port(app: &mut App, port: u16, listening: bool, scope: Scope, sent: u64, rece
         rtt_us: 14_000,
         resent: 2,
     });
+}
+
+pub fn usage() -> Usage {
+    let gib = |n: f64| (n * f64::from(1 << 30)) as u64;
+    let file = |name: &str, n: f64| Node {
+        name: name.into(),
+        bytes: gib(n),
+        files: 1,
+        ..Node::default()
+    };
+    let folder = |name: &str, small: f64, children: Vec<Node>| Node {
+        name: name.into(),
+        bytes: gib(small) + children.iter().map(|c| c.bytes).sum::<u64>(),
+        files: 1200 + children.iter().map(|c| c.files).sum::<u64>(),
+        folder: true,
+        children,
+        small: Amount {
+            files: 1200,
+            bytes: gib(small),
+        },
+    };
+    let downloads = vec![file("old-backup.zip", 21.5), file("film.mkv", 4.2)];
+    let alice = vec![
+        folder("Downloads", 0.1, downloads),
+        folder("Pictures", 6.4, vec![]),
+        file("notes.db", 0.3),
+    ];
+    let var = vec![folder("log", 0.2, vec![file("syslog.1", 1.1)])];
+    let root = vec![
+        folder("home", 0.0, vec![folder("alice", 0.9, alice)]),
+        folder("usr", 14.2, vec![]),
+        folder("var", 3.1, var),
+    ];
+    let found = Found {
+        root: folder("/", 0.1, root),
+        closed: vec![
+            "/root".into(),
+            "/var/lib/docker".into(),
+            "/var/lib/private".into(),
+        ],
+    };
+    let volumes = vec![file("shop_database", 18.4), file("old_test", 2.2)];
+    let docker = vec![file("Images", 9.7), folder("Volumes", 0.0, volumes)];
+    Usage::new(found, Some(folder("Docker", 0.0, docker)), 91 << 30)
 }
 
 pub fn names() -> Vec<(IpAddr, Vec<String>)> {
