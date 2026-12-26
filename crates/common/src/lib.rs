@@ -102,6 +102,17 @@ pub struct Snapshot {
     /// Bytes the kernel could not attribute since the service started.
     pub missed_net: u64,
     pub missed_disk: u64,
+    pub udp: UdpCount,
+}
+
+/// Whether the traffic per app includes UDP.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UdpCount {
+    #[default]
+    No,
+    Yes,
+    /// Asked for, but not possible, and why.
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -12,7 +12,7 @@ use crate::ask::{Answer, Question};
 use crate::files::{Files, Row};
 use crate::gpu::{Gpu, GpuUse};
 use crate::kill::{self, Action, Choice, Target};
-use crate::remote::Server;
+use crate::remote::{Rights, Server};
 use crate::search;
 use crate::sort::{Col, List, Sorting, Value};
 use crate::source::{Command, Update, Wanted};
@@ -94,14 +94,14 @@ pub enum Popup {
         search: String,
         selected: usize,
         /// As changed by the user; otherwise as it was the last time.
-        sudo: Option<bool>,
+        rights: Option<Rights>,
     },
     /// A server that is in no list: name, port and key file.
     OtherServer {
         fields: [String; 3],
-        /// After the fields comes the choice for sudo.
+        /// After the fields comes the choice for sudo and UDP.
         field: usize,
-        sudo: bool,
+        rights: Rights,
         error: Option<String>,
     },
     /// A connection is being made, and what ssh said last.
@@ -337,11 +337,15 @@ pub fn places(servers: &[(Server, bool)], search: &str) -> Vec<Place> {
 impl Place {
     /// Logs in as root, so sudo changes nothing.
     pub fn root(&self) -> bool {
-        matches!(self, Self::Known(s, _) | Self::Typed(s) if s.host.starts_with("root@"))
+        matches!(self, Self::Known(s, _) | Self::Typed(s) if s.root_login())
     }
 
-    pub fn sudo(&self) -> bool {
-        matches!(self, Self::Known(s, _) if s.sudo)
+    /// As they were the last time.
+    pub fn rights(&self) -> Rights {
+        match self {
+            Self::Known(s, _) => s.rights,
+            _ => Rights::default(),
+        }
     }
 }
 
@@ -1170,7 +1174,7 @@ impl App {
             Some(Popup::Connect {
                 search,
                 selected,
-                sudo,
+                rights,
             }) => {
                 let list = places(&self.servers, search);
                 let last = list.len() - 1;
@@ -1178,21 +1182,21 @@ impl App {
                 match code {
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
-                        *sudo = None;
+                        *rights = None;
                     }
                     KeyCode::Down => {
                         *selected = (*selected + 1).min(last);
-                        *sudo = None;
+                        *rights = None;
                     }
-                    KeyCode::Tab => *sudo = Some(!sudo.unwrap_or(place.sudo())),
+                    KeyCode::Tab => *rights = Some(rights.unwrap_or(place.rights()).next(place.root())),
                     KeyCode::Enter => {
-                        let sudo = sudo.unwrap_or(place.sudo());
+                        let rights = rights.unwrap_or(place.rights());
                         let typed = std::mem::take(search);
                         self.popup = None;
                         match place {
                             Place::ThisPc => return Effect::Connect(None),
                             Place::Known(server, _) | Place::Typed(server) => {
-                                return Effect::Connect(Some(Server { sudo, ..server }));
+                                return Effect::Connect(Some(Server { rights, ..server }));
                             }
                             Place::Other => {
                                 let fields = match Server::typed(&typed) {
@@ -1206,7 +1210,7 @@ impl App {
                                 self.popup = Some(Popup::OtherServer {
                                     fields,
                                     field: 0,
-                                    sudo,
+                                    rights,
                                     error: None,
                                 });
                             }
@@ -1214,15 +1218,15 @@ impl App {
                     }
                     KeyCode::Char(c) => {
                         search.push(c);
-                        (*selected, *sudo) = (0, None);
+                        (*selected, *rights) = (0, None);
                     }
                     KeyCode::Backspace => {
                         search.pop();
-                        (*selected, *sudo) = (0, None);
+                        (*selected, *rights) = (0, None);
                     }
                     KeyCode::Esc if !search.is_empty() => {
                         search.clear();
-                        (*selected, *sudo) = (0, None);
+                        (*selected, *rights) = (0, None);
                     }
                     KeyCode::Esc => self.popup = None,
                     _ => {}
@@ -1231,7 +1235,7 @@ impl App {
             Some(Popup::OtherServer {
                 fields,
                 field,
-                sudo,
+                rights,
                 error,
             }) => match code {
                 KeyCode::Up | KeyCode::BackTab => *field = field.saturating_sub(1),
@@ -1239,7 +1243,7 @@ impl App {
                 KeyCode::Enter => match Server::new(&fields[0], &fields[1], &fields[2]) {
                     Ok(server) => {
                         let server = Server {
-                            sudo: *sudo,
+                            rights: *rights,
                             ..server
                         };
                         self.popup = None;
@@ -1250,7 +1254,7 @@ impl App {
                 KeyCode::Esc => self.popup = None,
                 // The last line is not text but yes or no.
                 KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if *field == fields.len() => {
-                    *sudo = !*sudo;
+                    *rights = rights.next(fields[0].starts_with("root@"));
                 }
                 KeyCode::Backspace => {
                     if let Some(text) = fields.get_mut(*field) {
@@ -1540,7 +1544,7 @@ impl App {
         let selected = now.and_then(|s| self.servers.iter().position(|(o, _)| o.same(s)));
         self.popup = Some(Popup::Connect {
             search: String::new(),
-            sudo: None,
+            rights: None,
             selected: selected.map_or(0, |i| i + 1),
         });
     }

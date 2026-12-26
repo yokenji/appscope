@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use crate::remote::Server;
+use crate::remote::{Rights, Server};
 use crate::theme::ThemeName;
 
 const MAX_SERVERS: usize = 20;
@@ -48,9 +48,13 @@ pub fn servers(path: &Path) -> Vec<Server> {
             let text = |name| s.get(name).and_then(|v| v.as_str()).unwrap_or_default();
             let port = s.get("port").and_then(|v| v.as_integer());
             let port = port.map_or_else(String::new, |p| p.to_string());
-            let sudo = s.get("sudo").and_then(|v| v.as_bool()).unwrap_or_default();
+            let on = |name| s.get(name).and_then(|v| v.as_bool()).unwrap_or_default();
+            let rights = Rights {
+                sudo: on("sudo"),
+                udp: on("udp"),
+            };
             let server = Server::new(text("host"), &port, text("key")).ok()?;
-            Some(Server { sudo, ..server })
+            Some(Server { rights, ..server })
         })
         .collect()
 }
@@ -69,8 +73,10 @@ pub fn remember(path: &Path, server: &Server) -> io::Result<()> {
         if let Some(key) = s.key {
             one.insert("key".into(), key.into());
         }
-        if s.sudo {
-            one.insert("sudo".into(), true.into());
+        for (name, on) in [("sudo", s.rights.sudo), ("udp", s.rights.udp)] {
+            if on {
+                one.insert(name.into(), true.into());
+            }
         }
         toml::Value::Table(one)
     });
@@ -103,7 +109,10 @@ mod tests {
         let nas = Server::new("me@nas", "2222", "~/.ssh/nas").unwrap();
         // The same server with sudo replaces the one without.
         let root = Server {
-            sudo: true,
+            rights: Rights {
+                sudo: true,
+                udp: true,
+            },
             ..web.clone()
         };
         for s in [&web, &nas, &root] {

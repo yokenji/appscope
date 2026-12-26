@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use appscope_common::{Proto, Traffic};
+use appscope_common::{Proto, Traffic, UdpCount};
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, netlink, sockopt};
 
 use crate::kernel::{Exited, Flow, FlowKey, KernelCounters};
@@ -116,6 +116,10 @@ impl KernelCounters for Sockets {
     fn counts(&self, uid: u32) -> bool {
         let me = rustix::process::geteuid().as_raw();
         !self.0.borrow().blind && (me == 0 || me == uid)
+    }
+
+    fn udp(&self) -> UdpCount {
+        UdpCount::No
     }
 
     fn missed(&self) -> (u64, u64) {

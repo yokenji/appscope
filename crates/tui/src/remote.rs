@@ -22,10 +22,10 @@ const ERROR: &str = "APPSCOPE-ERROR ";
 /// The question of sudo, which has no end of line.
 const PASSWORD: &str = "APPSCOPE-PASSWORD";
 const NEEDS_PASSWORD: &str = "sudo needs your password";
-/// Servers may print a welcome text first, but not endlessly.
 /// How long ssh may take to end after it failed.
 const ENDING: Duration = Duration::from_secs(15);
 const CHANGED: &str = "IDENTIFICATION HAS CHANGED";
+/// Servers may print a welcome text first, but not endlessly.
 const MAX_WELCOME: usize = 256 << 10;
 
 /// Runs on the server. On one line and without single quotes, exclamation marks
@@ -36,7 +36,7 @@ const SCRIPT: &str = concat!(
     r#"clean() { [ -z "$d" ] || { rm -f "$d/$h"; rmdir "$d"; } 2>/dev/null; }; "#,
     r#"trap clean EXIT; trap "exit 1" HUP INT TERM PIPE; umask 077; "#,
     r#"[ "$(uname -s)" = Linux ] || { echo "APPSCOPE-ERROR this server does not run Linux"; exit 1; }; "#,
-    r#"echo "APPSCOPE-SEND $(uname -m)"; read -r size root || exit 1; "#,
+    r#"echo "APPSCOPE-SEND $(uname -m)"; read -r size root udp || exit 1; "#,
     r#"for b in "$XDG_RUNTIME_DIR" /dev/shm /tmp /var/tmp "$HOME"; do "#,
     r#"[ -n "$b" ] && [ -d "$b" ] && [ -w "$b" ] || continue; "#,
     r#"n=$(mktemp -d "$b/appscope.XXXXXX" 2>/dev/null) || continue; "#,
@@ -45,10 +45,10 @@ const SCRIPT: &str = concat!(
     r#"[ "$(wc -c < "$d/$h")" -eq "$size" ] || "#,
     r#"{ echo "APPSCOPE-ERROR the temporary helper did not arrive completely; is the disk full?"; exit 1; }; "#,
     r#"chmod 700 "$d/$h"; "$d/$h" --check 2>/dev/null || continue; "#,
-    r#"[ "$root" = sudo ] && [ "$(id -u)" -ne 0 ] || exec "$d/$h" --serve "$d"; "#,
+    r#"[ "$root" = sudo ] && [ "$(id -u)" -ne 0 ] || exec "$d/$h" --serve "$d" $udp; "#,
     r#"command -v sudo >/dev/null || { echo "APPSCOPE-ERROR this server has no sudo"; exit 1; }; "#,
     // Not with exec: when sudo refuses, our file must still be removed.
-    r#"sudo -S -p APPSCOPE-PASSWORD "$d/$h" --serve "$d" 2>&1; exit; "#,
+    r#"sudo -S -p APPSCOPE-PASSWORD "$d/$h" --serve "$d" $udp 2>&1; exit; "#,
     r#"done; echo "APPSCOPE-ERROR this server does not allow a temporary program to start"; exit 1"#,
 );
 
@@ -59,8 +59,30 @@ pub struct Server {
     pub port: Option<u16>,
     /// Only the path; `ssh` reads the key itself.
     pub key: Option<String>,
-    /// Run the helper as root, to see the apps of every user.
+    pub rights: Rights,
+}
+
+/// What the helper may do on the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rights {
+    /// Run as root, to see the apps of every user.
     pub sudo: bool,
+    /// Count UDP too, with a small program in the kernel. Only possible as root.
+    pub udp: bool,
+}
+
+impl Rights {
+    /// One step more, and after the last one back to the start.
+    pub fn next(self, root: bool) -> Self {
+        match (self.sudo || root, self.udp) {
+            (false, _) => Self {
+                sudo: true,
+                udp: false,
+            },
+            (true, false) => Self { udp: true, ..self },
+            (true, true) => Self::default(),
+        }
+    }
 }
 
 impl Server {
@@ -82,17 +104,22 @@ impl Server {
             host: host.to_owned(),
             port,
             key,
-            sudo: false,
+            rights: Rights::default(),
         })
     }
 
-    /// Whether only the use of sudo is different.
+    /// Whether at most the rights are different.
     pub fn same(&self, other: &Self) -> bool {
         (&self.host, self.port, &self.key) == (&other.host, other.port, &other.key)
     }
 
     pub fn as_root(&self) -> bool {
-        self.sudo || self.host.starts_with("root@")
+        self.rights.sudo || self.root_login()
+    }
+
+    /// Logs in as root, so sudo changes nothing.
+    pub fn root_login(&self) -> bool {
+        self.host.starts_with("root@")
     }
 
     /// Reads what `label` writes: a name with or without a port.
@@ -315,8 +342,9 @@ fn start(
         Heard::Password => bail!("The server did not answer as expected"),
     };
     let helper = helper(&arch)?;
-    let root = if server.sudo { " sudo" } else { "" };
-    writeln!(output, "{}{root}", helper.len())?;
+    let root = if server.rights.sudo { "sudo" } else { "user" };
+    let udp = if server.rights.udp { "udp" } else { "" };
+    writeln!(output, "{} {root} {udp}", helper.len())?;
     output.write_all(&helper)?;
     output.flush()?;
     let mut asked = false;

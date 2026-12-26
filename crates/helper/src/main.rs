@@ -1,6 +1,8 @@
 //! Runs on a server for as long as someone watches it over SSH. Its file is
 //! removed as soon as it has started, it only reads, and it opens no port.
 
+mod udp;
+
 use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +13,8 @@ use appscope_collector::sampler::Sampler;
 use appscope_collector::sockets::Sockets;
 use appscope_common::Snapshot;
 use appscope_common::protocol::{self, READY, Request, Response};
+
+use crate::udp::{Counters, Udp};
 
 /// The screen asks every second. Without questions the connection is dead, even
 /// when the server has not noticed that yet.
@@ -23,11 +27,11 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         // Only proves that this server can run it.
         ["--check"] => {}
-        ["--serve", dir] => {
+        ["--serve", dir, options @ ..] => {
             // A running program does not need its file any more.
             remove(&PathBuf::from(dir));
             // An error means that the other side left.
-            let _ = serve();
+            let _ = serve(options.contains(&"udp"));
         }
         _ => {
             eprintln!("AppScope starts this by itself, see: appscope --ssh");
@@ -46,7 +50,7 @@ fn remove(dir: &std::path::Path) {
     }
 }
 
-fn serve() -> io::Result<()> {
+fn serve(udp: bool) -> io::Result<()> {
     static ASKED: AtomicU64 = AtomicU64::new(0);
     let start = Instant::now();
     thread::spawn(move || {
@@ -67,7 +71,10 @@ fn serve() -> io::Result<()> {
         "/usr/share/applications".into(),
         "/usr/local/share/applications".into(),
     ]);
-    let sockets = Sockets::default();
+    let counters = Counters {
+        tcp: Sockets::default(),
+        udp: udp.then(Udp::attach),
+    };
     let mut last: Option<(Instant, Snapshot)> = None;
     loop {
         let request: Request = protocol::read(&mut input, Some(MAX_REQUEST))?;
@@ -79,7 +86,7 @@ fn serve() -> io::Result<()> {
             Request::Snapshot => {
                 let snapshot = match last.take() {
                     Some((at, s)) if at.elapsed() < AT_MOST_EVERY => (at, s),
-                    _ => (Instant::now(), sampler.sample(Some(&sockets)).0),
+                    _ => (Instant::now(), sampler.sample(Some(&counters)).0),
                 };
                 last = Some(snapshot.clone());
                 Response::Snapshot(Box::new(snapshot.1))

@@ -11,7 +11,7 @@ use appscope_common::{App, DiskIo, Unit};
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, OpenObject};
 
-use crate::kernel::{u32_at, u64_at};
+use appscope_collector::records::{u32_at, u64_at};
 
 #[allow(unused_imports, clippy::all)]
 mod skel {

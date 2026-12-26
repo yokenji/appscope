@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use appscope_common::{DiskIo, Proto, Traffic};
+use appscope_common::{DiskIo, Proto, Traffic, UdpCount};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlowKey {
@@ -44,6 +44,9 @@ pub trait KernelCounters {
     /// Whether it counts the traffic of processes of this user.
     fn counts(&self, _uid: u32) -> bool {
         true
+    }
+    fn udp(&self) -> UdpCount {
+        UdpCount::Yes
     }
     /// Bytes that could not be attributed: (network, disk).
     fn missed(&self) -> (u64, u64);

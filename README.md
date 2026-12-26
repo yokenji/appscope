@@ -88,11 +88,15 @@ You can also start with it:
 ```sh
 appscope --ssh user@server          # your own apps on the server
 appscope --ssh user@server --sudo   # the apps of all users
+appscope --ssh user@server --sudo --udp   # and their UDP traffic
 ```
 
 - **sudo:** without it, Linux only shows traffic, ports and disk use of your own apps. The
-  rest shows `?`. In the connect window, `Tab` turns sudo on or off. With sudo, the helper
+  rest shows `?`. In the connect window, `Tab` turns sudo on. With sudo, the helper
   below runs as root on the server.
+- **UDP:** normally only TCP is counted on a server. Press `Tab` once more to count UDP too, such
+  as DNS and HTTP/3. This needs sudo and Linux 5.5 or newer with BTF. A small program then
+  counts in the kernel of the server while you watch, and Linux removes it when you leave.
 - **Login:** AppScope uses the `ssh` on your PC, version 8.4 or newer, with your own keys and
   settings. Questions, such as a password, appear in a window. Passwords are not saved.
 - **On the server:** a small helper program runs while you watch. It deletes its own file when
@@ -101,8 +105,7 @@ appscope --ssh user@server --sudo   # the apps of all users
   Otherwise you go back to your own PC.
 
 On a server there is no history, file list, disk space per app or GPU, and you cannot stop
-apps. Only TCP traffic is counted, and very short connections can be missed. The server needs
-an Intel or AMD processor.
+apps. Very short TCP connections can be missed. The server needs an Intel or AMD processor.
 
 ## Keys
 
@@ -133,8 +136,8 @@ A list that does not fit gets a scrollbar at its right side.
 
 - **CPU** is a share of the whole PC: 100% means that all cores are busy.
 - **Network** is what apps send and receive, without the extra data that networks add. It is a
-  little lower than what your router shows. Ping and other traffic of Linux itself belongs to
-  no app.
+  little lower than what your router shows. Ping, WireGuard and other traffic of Linux itself
+  belongs to no app.
 - **Port** is the app's own port when it offers a service, marked `(own)`. Otherwise it is the
   port it connects to.
 - **Interface** is the network an app uses, such as Wi-Fi or a VPN. A container shows its Docker
@@ -192,5 +195,5 @@ copyright notice. There is no warranty.
 Everything in `crates/daemon/bpf` has the [GPL-2.0](crates/daemon/bpf/LICENSE) license instead:
 two small programs that run inside the kernel, and `vmlinux.h`, which is made from the kernel.
 They use kernel functions that Linux only allows for programs with a GPL-compatible license.
-They are also part of the built `appscoped`, so if you share that file, the GPL applies to
-that part.
+They are also part of the built `appscoped` and `appscope-helper`, so if you share those files,
+the GPL applies to that part.

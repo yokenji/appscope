@@ -18,7 +18,9 @@ use ratatui::text::{Line, Span};
 
 use crate::app::{App, Hit, Range, Series, Tab, View};
 use crate::format::{bytes, percent};
+use crate::remote::clean;
 use crate::theme::{Metric, Theme};
+use appscope_common::UdpCount;
 use widgets::{alarm, bar, cut, graph, panel, title};
 
 /// From this width the selected app is shown next to the list.
@@ -40,20 +42,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         );
         return;
     }
-    let banner = u16::from(app.no_service.is_some());
+    let banner = banner(app);
     let [head, note, body, foot] = Layout::vertical([
         Constraint::Length(2),
-        Constraint::Length(banner),
+        Constraint::Length(u16::from(banner.is_some())),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .areas(area);
     header(f, app, head);
-    if let Some(reason) = &app.no_service {
-        let text = match app.server {
-            Some(_) => format!(" ! {reason}"),
-            None => format!(" ! Limited data: {reason}. No traffic per app and no history. See README.md"),
-        };
+    if let Some(text) = banner {
         let style = Style::new().fg(app.theme.warn);
         f.buffer_mut()
             .set_line(note.x, note.y, &Line::styled(text, style), note.width);
@@ -87,13 +85,31 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     popup::draw(f, app, area);
 }
 
+/// Why something is missing, where that matters.
+fn banner(app: &App) -> Option<String> {
+    let network = match &app.detail {
+        Some((_, tab)) => *tab == Tab::Network,
+        None => app.view == View::Network,
+    };
+    match (&app.no_service, &app.server, &app.snapshot.udp) {
+        (Some(reason), Some(_), _) => Some(format!(" ! {reason}")),
+        (Some(reason), None, _) => Some(format!(
+            " ! Limited data: {reason}. No traffic per app and no history. See README.md"
+        )),
+        (None, Some(_), UdpCount::Failed(why)) if network => {
+            Some(format!(" ! UDP is not counted on this server: {}", clean(why)))
+        }
+        _ => None,
+    }
+}
+
 /// The machine on the first line, and what to see of it on the second.
 fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme.clone();
     let buf = f.buffer_mut();
     let mut line = vec![Span::raw(" "), Span::styled("AppScope", t.strong())];
     if let Some(server) = &app.server {
-        let sudo = if server.sudo { " sudo" } else { "" };
+        let sudo = if server.rights.sudo { " sudo" } else { "" };
         let name = widgets::cut(&server.label(), (area.width as usize).saturating_sub(28));
         let style = Style::new().fg(t.accent).add_modifier(Modifier::BOLD);
         line.push(Span::styled(format!(" @ {name}{sudo}"), style));
@@ -964,8 +980,19 @@ mod tests {
         let other = a.snapshot.apps[0].id.clone();
         a.snapshot.apps[0].net_known = false;
         a.snapshot.apps[0].links.clear();
+        a.snapshot.udp = UdpCount::No;
         insta::assert_snapshot!("server", render(&mut a, 200, 50));
         assert!(render(&mut a, 80, 24).contains("@ me@web"));
+        press(&mut a, "2");
+        assert!(render(&mut a, 120, 30).contains("Apps by port, TCP only"));
+        a.snapshot.udp = UdpCount::Failed("its Linux is too old".into());
+        assert!(
+            render(&mut a, 120, 30).contains("! UDP is not counted on this server: its Linux is too old")
+        );
+        a.snapshot.udp = UdpCount::Yes;
+        let counted = render(&mut a, 120, 30);
+        assert!(!counted.contains("TCP only") && !counted.contains("not counted"));
+        press(&mut a, "1");
         // Stopping would hit a process of this PC with the same number.
         press(&mut a, "k");
         assert!(a.popup.is_none());
@@ -1100,20 +1127,29 @@ mod tests {
         assert!(render(&mut a, 80, 24).contains("Port      2200"));
         assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("Q@new:2200".into())));
         // Tab chooses sudo, and a server keeps what was used the last time.
-        a.servers[1].0.sudo = true;
+        a.servers[1].0.rights.sudo = true;
         press(&mut a, "c↓↓");
         insta::assert_snapshot!("connect-sudo", render(&mut a, 80, 24));
-        let sudo = |a: &mut App| match a.key(KeyEvent::from(KeyCode::Enter)) {
-            Effect::Connect(Some(s)) => Some(s.sudo),
+        let rights = |a: &mut App| match a.key(KeyEvent::from(KeyCode::Enter)) {
+            Effect::Connect(Some(s)) => Some((s.rights.sudo, s.rights.udp)),
             _ => None,
         };
-        assert_eq!(sudo(&mut a), Some(true));
+        assert_eq!(rights(&mut a), Some((true, false)));
+        // UDP is a choice of its own, and never without sudo.
         press(&mut a, "c↓↓\t");
-        assert_eq!(sudo(&mut a), Some(false));
+        insta::assert_snapshot!("connect-udp", render(&mut a, 80, 24));
+        assert_eq!(rights(&mut a), Some((true, true)));
+        press(&mut a, "c↓↓\t\t");
+        assert_eq!(rights(&mut a), Some((false, false)));
         press(&mut a, "c↓\t");
-        assert_eq!(sudo(&mut a), Some(true));
+        assert_eq!(rights(&mut a), Some((true, false)));
+        press(&mut a, "croot@new\t");
+        assert_eq!(rights(&mut a), Some((false, true)));
         press(&mut a, "cq@new↓\n↓↓↓ x");
-        assert_eq!(sudo(&mut a), Some(true));
+        assert_eq!(rights(&mut a), Some((true, false)));
+        press(&mut a, "cq@new↓\n↓↓↓  ");
+        assert!(render(&mut a, 80, 24).contains("SUDO and UDP: apps of all users   Space turns off"));
+        assert_eq!(rights(&mut a), Some((true, true)));
         // Esc first clears the search and then closes.
         press(&mut a, "cxyz\u{1b}");
         assert!(a.popup.is_some());

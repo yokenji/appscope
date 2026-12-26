@@ -31,12 +31,14 @@ use ratatui::crossterm::execute;
 
 const USAGE: &str = "AppScope shows what every application on this PC is doing.
 
-Usage: appscope [--ssh SERVER [--port N] [--key FILE] [--sudo]] [--demo] [--socket PATH]
+Usage: appscope [--ssh SERVER [--port N] [--key FILE] [--sudo [--udp]]] [--demo]
+                [--socket PATH]
 
   --ssh SERVER    watch a Linux server; nothing is installed there
   --port N        its SSH port, when that is not in your SSH config
   --key FILE      the SSH key to use, when that is not in your SSH config
   --sudo          see the apps of all users there, with sudo on the server
+  --udp           also count UDP there, with a small program in its kernel
   --demo          show made-up data
   --socket PATH   use a service at another place
 Press ? inside the program for all keys.";
@@ -60,14 +62,15 @@ fn start() -> Result<()> {
     let mut socket = PathBuf::from(protocol::SOCKET);
     let mut demo = false;
     let (mut host, mut port, mut key) = (None, String::new(), String::new());
-    let mut sudo = false;
+    let mut rights = remote::Rights::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.len()) {
             ("--demo", _) => demo = true,
             ("--socket", 1..) => socket = args.next().unwrap_or_default().into(),
             ("--ssh", 1..) => host = args.next(),
-            ("--sudo", _) => sudo = true,
+            ("--sudo", _) => rights.sudo = true,
+            ("--udp", _) => rights.udp = true,
             ("--port", 1..) => port = args.next().unwrap_or_default(),
             ("--key", 1..) => key = args.next().unwrap_or_default(),
             ("-h" | "--help", _) => {
@@ -77,8 +80,8 @@ fn start() -> Result<()> {
             _ => bail!("unknown option {arg}\n\n{USAGE}"),
         }
     }
-    if host.is_none() && (sudo || !port.is_empty() || !key.is_empty()) {
-        bail!("--port, --key and --sudo belong to --ssh\n\n{USAGE}");
+    if host.is_none() && (rights != remote::Rights::default() || !port.is_empty() || !key.is_empty()) {
+        bail!("--port, --key, --sudo and --udp belong to --ssh\n\n{USAGE}");
     }
     let config = config::path();
     let theme = config
@@ -88,7 +91,10 @@ fn start() -> Result<()> {
     let server = match host {
         Some(host) => {
             let server = remote::Server::new(&host, &port, &key)?;
-            Some(remote::Server { sudo, ..server })
+            if rights.udp && !rights.sudo && !server.root_login() {
+                bail!("--udp needs --sudo");
+            }
+            Some(remote::Server { rights, ..server })
         }
         None => None,
     };

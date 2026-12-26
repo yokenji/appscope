@@ -2,8 +2,14 @@
 name = "appscope-helper"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "MIT AND GPL-2.0-only"
 
 [dependencies]
+aya = "0.14"
+rustix = { version = "1", features = ["process", "system"] }
 appscope-collector.workspace = true
 appscope-common.workspace = true
+
+[build-dependencies]
+anyhow.workspace = true
+libbpf-sys = "2"

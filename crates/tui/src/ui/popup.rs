@@ -8,7 +8,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use super::widgets::{cut, cut_start, panel, scrollbar, title};
 use crate::app::{App, Place, Popup, places};
-use crate::remote::clean;
+use crate::remote::{Rights, clean};
 use crate::theme::{Theme, ThemeName};
 
 const HELP: &[(&str, &str)] = &[
@@ -43,27 +43,32 @@ fn sort_room(screen: Rect) -> usize {
     (screen.height as usize).saturating_sub(4).max(1)
 }
 
-/// The same, with the search line on top and a line about sudo.
+/// The same, with the search line on top and two lines about sudo and UDP.
 fn connect_room(screen: Rect) -> usize {
-    sort_room(screen).saturating_sub(3).max(1)
+    sort_room(screen).saturating_sub(4).max(1)
 }
 
-/// Whether the helper runs as root, and the key that changes it.
-fn sudo_line(t: &Theme, on: bool, root: bool, key: &str) -> Line<'static> {
-    if root {
-        return Line::styled("as root: you see the apps of all users", t.dimmed());
-    }
-    let (mark, what, color) = if on {
-        ("[x] with SUDO", ": you see the apps of all users", t.accent)
-    } else {
-        ("[ ] without sudo", ": you only see your own apps", t.warn)
+const UDP_NOTE: &str = "UDP counting runs a small program in the server's kernel while you watch";
+
+/// What the helper may do on the server, and the key that changes it.
+fn rights_line(t: &Theme, rights: Rights, root: bool, key: &str) -> Line<'static> {
+    let (mark, what, does) = match (rights.sudo || root, rights.udp) {
+        (false, _) => (
+            "[ ] without sudo",
+            ": you only see your own apps",
+            " turns sudo on",
+        ),
+        (true, false) if root => ("[x] as ROOT", ": apps of all users, TCP only", " adds UDP"),
+        (true, false) => ("[x] with SUDO", ": apps of all users, TCP only", " adds UDP"),
+        (true, true) if root => ("[x] as ROOT with UDP", ": apps of all users", " turns UDP off"),
+        (true, true) => ("[x] with SUDO and UDP", ": apps of all users", " turns off"),
     };
+    let color = if rights.sudo || root { t.accent } else { t.warn };
     let mut line = Line::from(vec![
         Span::styled(mark, Style::new().fg(color).add_modifier(Modifier::BOLD)),
         Span::styled(what, Style::new().fg(color)),
     ]);
     if !key.is_empty() {
-        let does = if on { " turns it off" } else { " turns sudo on" };
         line.push_span(Span::styled(format!("   {key}"), t.strong()));
         line.push_span(Span::styled(does, t.dimmed()));
     }
@@ -111,7 +116,7 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
         Some(Popup::Connect {
             search,
             selected,
-            sudo,
+            rights,
         }) => {
             let room = connect_room(screen);
             let skip = (selected + 1).saturating_sub(room);
@@ -144,12 +149,14 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
             }));
             lines.push(Line::raw(""));
             let place = all.get(*selected);
-            let on = sudo.unwrap_or(place.is_some_and(Place::sudo));
-            lines.push(if matches!(place, Some(Place::ThisPc)) {
-                Line::raw("")
+            if let Some(place) = place.filter(|p| !matches!(p, Place::ThisPc)) {
+                let rights = rights.unwrap_or(place.rights());
+                lines.push(rights_line(t, rights, place.root(), "Tab"));
+                let note = if rights.udp { UDP_NOTE } else { "" };
+                lines.push(Line::styled(note, t.dimmed()));
             } else {
-                sudo_line(t, on, place.is_some_and(Place::root), "Tab")
-            });
+                lines.extend([Line::raw(""), Line::raw("")]);
+            }
             let esc = if search.is_empty() { "cancel" } else { "clear" };
             lines.push(Line::styled(
                 format!("↑↓ choose   Enter connect   Esc {esc}"),
@@ -160,7 +167,7 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
         Some(Popup::OtherServer {
             fields,
             field,
-            sudo,
+            rights,
             error,
         }) => {
             let labels = [
@@ -191,9 +198,9 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
                 })
                 .collect();
             let on = *field == fields.len();
-            let mut last = sudo_line(
+            let mut last = rights_line(
                 t,
-                *sudo,
+                *rights,
                 fields[0].starts_with("root@"),
                 if on { "Space" } else { "" },
             );
@@ -205,6 +212,9 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
                 ),
             );
             lines.push(last);
+            if rights.udp {
+                lines.push(Line::styled(UDP_NOTE, t.dimmed()));
+            }
             lines.push(Line::raw(""));
             if let Some(e) = error {
                 lines.push(Line::styled(format!("! {e}"), Style::new().fg(t.warn)));

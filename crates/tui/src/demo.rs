@@ -192,6 +192,7 @@ pub fn snapshot(step: u64) -> Snapshot {
         apps,
         missed_net: 0,
         missed_disk: 0,
+        udp: UdpCount::Yes,
     }
 }
 

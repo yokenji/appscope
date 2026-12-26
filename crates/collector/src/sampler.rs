@@ -33,6 +33,8 @@ const OWNERS_EVERY: Duration = Duration::from_secs(10);
 const LINKS_EVERY: Duration = Duration::from_secs(10);
 const NAMES_EVERY: Duration = Duration::from_secs(60);
 const FLOW_IDLE: Duration = Duration::from_secs(30);
+/// A DNS server gets a new flow for every question, so these must go sooner.
+const UDP_IDLE: Duration = Duration::from_secs(5);
 
 /// What was used since the previous sample, for the history.
 #[derive(Debug, Default)]
@@ -250,6 +252,7 @@ impl Sampler {
             apps,
             missed_net: missed.0,
             missed_disk: missed.1,
+            udp: kernel.map(|k| k.udp()).unwrap_or_default(),
         };
         (snapshot, usage)
     }
@@ -378,7 +381,11 @@ impl Sampler {
             let (before, active) = self.flows.get(&key).copied().unwrap_or((Traffic::default(), now));
             let mut total = flow.total;
             let active = if total == before { active } else { now };
-            let idle = now.duration_since(active) > FLOW_IDLE;
+            let limit = match key.proto {
+                Proto::Tcp => FLOW_IDLE,
+                Proto::Udp => UDP_IDLE,
+            };
+            let idle = now.duration_since(active) > limit;
             let removed = if idle { kernel.remove_flow(&key) } else { None };
             if let Some(last) = &removed {
                 total = last.total; // may include bytes that arrived just now

@@ -1,6 +1,6 @@
 //! The app, network and disk lists.
 
-use appscope_common::{AppId, AppKind, LinkKind, Proto, Reach, Scope};
+use appscope_common::{AppId, AppKind, LinkKind, Proto, Reach, Scope, UdpCount};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -291,8 +291,8 @@ fn network(f: &mut Frame, app: &mut App, area: Rect) {
     let open = app.open_ports;
     let list_name = match (open, &app.server) {
         (true, _) => "Open ports",
-        (false, Some(_)) => "Apps by port, TCP only",
-        (false, None) => "Apps by port",
+        (false, Some(_)) if app.snapshot.udp != UdpCount::Yes => "Apps by port, TCP only",
+        (false, _) => "Apps by port",
     };
     let mut head = heading(app, list_name, rows.len());
     if app.snapshot.missed_net > 0 {
@@ -358,7 +358,10 @@ fn network(f: &mut Frame, app: &mut App, area: Rect) {
         let text = match (&app.no_service, app.search.is_empty()) {
             (_, true) if open => "No open ports found",
             _ if app.server.as_ref().is_some_and(|s| s.as_root()) && app.search.is_empty() => {
-                "No TCP traffic at the moment"
+                match app.snapshot.udp {
+                    UdpCount::Yes => "No traffic at the moment",
+                    _ => "No TCP traffic at the moment",
+                }
             }
             _ if app.server.is_some() && app.search.is_empty() => {
                 "No TCP traffic of your own apps; connect with sudo to see the others"

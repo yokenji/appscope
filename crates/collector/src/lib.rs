@@ -6,6 +6,7 @@ pub mod kernel;
 pub mod links;
 pub mod ports;
 pub mod process;
+pub mod records;
 pub mod sampler;
 pub mod sockets;
 pub mod system;
