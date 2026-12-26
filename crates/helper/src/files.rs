@@ -3,19 +3,22 @@
 
 use appscope_collector::files::{Hooks, KEY, VALUE};
 use aya::maps::{HashMap, MapData};
-use aya::programs::FExit;
+use aya::programs::{FEntry, FExit};
 use aya::{Btf, Ebpf, EbpfLoader, include_bytes_aligned};
 
 use crate::bpf::{self, Error};
 
-/// What it looks at in the kernel, and whether it can do without. The last two
-/// are internal to Linux, so they may be missing.
-const HOOKS: [(&str, &str, bool); 5] = [
+/// What it looks at in the kernel, and whether it can do without. Some are
+/// internal to Linux, so they may be missing.
+const HOOKS: [(&str, &str, bool); 8] = [
     ("on_open", "vfs_open", true),
     ("on_read", "vfs_read", true),
     ("on_write", "vfs_write", true),
     ("on_readv", "vfs_readv", false),
     ("on_writev", "vfs_writev", false),
+    ("on_copy", "vfs_copy_file_range", false),
+    ("on_send", "do_splice_direct", false),
+    ("on_splice", "do_splice", false),
 ];
 
 pub struct FileHooks {
@@ -32,6 +35,14 @@ impl FileHooks {
         let mut programs = EbpfLoader::new()
             .btf(Some(&types))
             .load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/files.bpf.o")))?;
+        // Without this one `on_copy` counts nothing.
+        let start: &mut FEntry = programs
+            .program_mut("on_copy_start")
+            .ok_or("on_copy_start")?
+            .try_into()?;
+        let _ = start
+            .load("vfs_copy_file_range", &types)
+            .and_then(|()| start.attach());
         for (name, function, needed) in HOOKS {
             let program: &mut FExit = programs.program_mut(name).ok_or(name)?.try_into()?;
             let done = program.load(function, &types).and_then(|()| program.attach());
@@ -77,13 +88,89 @@ impl Hooks for FileHooks {
 mod tests {
     use std::fs::{self, File};
     use std::io::{IoSlice, IoSliceMut, Read, Seek, Write};
+    use std::path::{Path, PathBuf};
 
     use appscope_collector::files::Tracing;
     use appscope_collector::sampler::Sampler;
-    use appscope_common::DiskIo;
-    use appscope_common::protocol::FileOps;
+    use appscope_common::protocol::{FileOps, FileUse};
+    use appscope_common::{App, DiskIo};
+    use rustix::pipe::{SpliceFlags, splice};
 
     use super::*;
+
+    /// Where the tests write, to try them on other file systems too.
+    fn folder(name: &str) -> PathBuf {
+        let base = std::env::var_os("APPSCOPE_TEST_DIR").unwrap_or("/var/tmp".into());
+        let dir = Path::new(&base).join(format!("appscope-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// Everything that Linux copies by itself, without counting it twice.
+    #[test]
+    #[ignore = "needs root"]
+    fn counts_what_linux_copies_by_itself() {
+        const SIZE: usize = 50_000;
+        let me = std::process::id();
+        let now = Sampler::new(Vec::new()).sample(None).0;
+        let mine = |a: &&App| a.processes.iter().any(|p| p.pid == me);
+        let app = &now.apps.iter().find(mine).unwrap().id;
+        let mut trace = Tracing::<FileHooks>::default();
+        let dir = folder("copy");
+        trace.read(app, &now, usize::MAX).unwrap();
+        for way in ["copy_file_range", "sendfile", "splice", "socket"] {
+            let (from, to) = (dir.join(format!("{way}.from")), dir.join(format!("{way}.to")));
+            fs::write(&from, vec![7; SIZE]).unwrap();
+            let (input, output) = (File::open(&from).unwrap(), File::create(&to).unwrap());
+            let mut left = SIZE;
+            let mut calls = 0;
+            let (pipe_out, pipe_in) = rustix::pipe::pipe().unwrap();
+            let (near, mut far) = std::os::unix::net::UnixStream::pair().unwrap();
+            while left > 0 {
+                let n = match way {
+                    "copy_file_range" => {
+                        rustix::fs::copy_file_range(&input, None, &output, None, left).unwrap()
+                    }
+                    "sendfile" => rustix::fs::sendfile(&output, &input, None, left).unwrap(),
+                    "socket" => {
+                        let n = rustix::fs::sendfile(&near, &input, None, left.min(4096)).unwrap();
+                        far.read_exact(&mut vec![0; n]).unwrap();
+                        n
+                    }
+                    _ => {
+                        let flags = SpliceFlags::empty();
+                        let n = splice(&input, None, &pipe_in, None, left, flags).unwrap();
+                        assert_eq!(splice(&pipe_out, None, &output, None, n, flags).unwrap(), n);
+                        n
+                    }
+                };
+                left -= n;
+                calls += 1;
+            }
+            let files = trace.read(app, &now, usize::MAX).unwrap();
+            let used = |path: &Path| {
+                let same = |f: &&FileUse| Path::new(&f.path) == path;
+                let all: Vec<_> = files.iter().filter(same).collect();
+                assert_eq!(all.len(), 1, "{way}: {files:#?}");
+                all[0].ops
+            };
+            let (from, to) = (used(&from), used(&to));
+            assert_eq!((from.io.read, from.reads), (SIZE as u64, calls), "{way}");
+            let written = if way == "socket" {
+                (0, 0)
+            } else {
+                (SIZE as u64, calls)
+            };
+            assert_eq!((to.io.written, to.writes), written, "{way}");
+            assert_eq!((to.io.read, from.io.written), (0, SIZE as u64), "{way}");
+            // Nothing may be counted under another name either.
+            let all: u64 = files.iter().map(|f| f.ops.io.written).sum();
+            let ours = |f: &&FileUse| Path::new(&f.path).starts_with(&dir);
+            let known: u64 = files.iter().filter(ours).map(|f| f.ops.io.written).sum();
+            assert_eq!(all, known, "{way}: {files:#?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Run it as root, like the test in `udp.rs`.
     #[test]
@@ -91,12 +178,11 @@ mod tests {
     fn counts_every_file_exactly() {
         let me = std::process::id();
         let now = Sampler::new(Vec::new()).sample(None).0;
-        let mine = |a: &&appscope_common::App| a.processes.iter().any(|p| p.pid == me);
+        let mine = |a: &&App| a.processes.iter().any(|p| p.pid == me);
         let app = &now.apps.iter().find(mine).unwrap().id;
         let other = &now.apps.iter().find(|a| !mine(a)).unwrap().id;
         let mut trace = Tracing::<FileHooks>::default();
-        let dir = std::path::PathBuf::from(format!("/var/tmp/appscope-test-{me}"));
-        fs::create_dir(&dir).unwrap();
+        let dir = folder("test");
         let path = dir.join("a file.bin");
         let used = |trace: &mut Tracing<FileHooks>, app| {
             let files = trace.read(app, &now, usize::MAX).unwrap();

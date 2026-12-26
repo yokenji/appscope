@@ -13,3 +13,6 @@ appscope-common.workspace = true
 [build-dependencies]
 anyhow.workspace = true
 libbpf-sys = "2"
+
+[dev-dependencies]
+rustix = { version = "1", features = ["fs", "pipe"] }

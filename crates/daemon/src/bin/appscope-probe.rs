@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
@@ -203,14 +203,19 @@ fn traced_files() -> Result<bool> {
         let start = Instant::now();
         ok &= read(&mut trace, app, &snapshot)?.is_empty();
         let ready = start.elapsed();
-        let ops = traced_write(&mut trace, app, &snapshot, size)?;
-        let bytes = [("written", ops.io.written), ("read", ops.io.read)];
+        let (ops, copy) = traced_write(&mut trace, app, &snapshot, size)?;
+        let bytes = [("written", ops.io.written), ("read twice", ops.io.read / 2)];
         ok &= report(&format!("File tracing{round}"), size as u64, &bytes);
-        // Once to write and once to read.
-        ok &= report(&format!("File opens{round}"), 2, &[("opened", ops.opens)]);
+        ok &= report(
+            &format!("Copied by Linux{round}"),
+            size as u64,
+            &[("written", copy.io.written)],
+        );
+        // Once to write, once to read and once to copy.
+        ok &= report(&format!("File opens{round}"), 3, &[("opened", ops.opens)]);
         println!("     getting ready took {ready:.1?}");
         // Nothing of ours may be counted for another app.
-        let ops = traced_write(&mut trace, other, &snapshot, 1000)?;
+        let (ops, _) = traced_write(&mut trace, other, &snapshot, 1000)?;
         ok &= report("Files of another app", 0, &[("written", ops.io.written)]);
     }
     // Again, to prove that detaching and attaching works.
@@ -223,26 +228,29 @@ fn read(trace: &mut Tracing<FileTrace>, app: &App, snapshot: &Snapshot) -> Resul
     trace.read(&app.id, snapshot, usize::MAX).map_err(Error::msg)
 }
 
-/// Writes and reads a file while `app` is followed, and returns what was
-/// counted for that file.
+/// Writes, reads and copies a file while `app` is followed, and returns what was
+/// counted for that file and for the copy.
 fn traced_write(
     trace: &mut Tracing<FileTrace>,
     app: &App,
     snapshot: &Snapshot,
     size: usize,
-) -> Result<FileOps> {
+) -> Result<(FileOps, FileOps)> {
     let me = std::process::id();
     let dir = PathBuf::from(format!("/var/tmp/appscope-probe-{me}"));
-    let path = dir.join("traced file.bin");
+    let (path, copy) = (dir.join("traced file.bin"), dir.join("copy.bin"));
     read(trace, app, snapshot)?;
     fs::create_dir(&dir)?;
     let io = fs::write(&path, vec![1; size]).and_then(|()| fs::read(&path));
+    let io = io.and_then(|_| fs::copy(&path, &copy));
     fs::remove_dir_all(&dir)?;
     io?;
-    let path = path.display().to_string();
     let files = read(trace, app, snapshot)?;
-    let used = files.into_iter().find(|f| f.path == path);
-    Ok(used.map(|f| f.ops).unwrap_or_default())
+    let used = |path: &Path| {
+        let one = files.iter().find(|f| Path::new(&f.path) == path);
+        one.map(|f| f.ops).unwrap_or_default()
+    };
+    Ok((used(&path), used(&copy)))
 }
 
 fn live(kernel: &Kernel, time: Duration) {

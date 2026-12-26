@@ -54,15 +54,36 @@ struct {
 	__type(value, struct file_value);
 } scratch SEC(".maps");
 
+// Threads inside vfs_copy_file_range, with the file that they copy. It can call itself, for the
+// files behind those of a container, and the function that sendfile uses.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64);
+	__type(value, __u64);
+} copying SEC(".maps");
+
+static __always_inline bool watched(void)
+{
+	__u64 pid = bpf_get_current_pid_tgid() >> 32;
+	__u64 cgroup = bpf_get_current_cgroup_id() | WATCH_CGROUP;
+
+	return bpf_map_lookup_elem(&watch, &pid) || bpf_map_lookup_elem(&watch, &cgroup);
+}
+
 static __always_inline void walk(struct file_value *v, struct file *file)
 {
 	struct dentry *d = BPF_CORE_READ(file, f_path.dentry);
 	struct mount *m = container_of(BPF_CORE_READ(file, f_path.mnt), struct mount, mnt);
-	__u32 n = 0;
+	// Counted in the table and not in a register: before running this, Linux checks every value
+	// that a register can have, and that would be too much work.
+	volatile __u32 *parts = &v->parts;
 
+	*parts = 0;
 	v->complete = 0;
 	for (int i = 0; i < PARTS + 8; i++) {
 		struct dentry *parent;
+		__u32 n;
 		if (d == BPF_CORE_READ(m, mnt.mnt_root)) {
 			struct mount *up = BPF_CORE_READ(m, mnt_parent);
 			if (up == m) {
@@ -74,14 +95,14 @@ static __always_inline void walk(struct file_value *v, struct file *file)
 			continue;
 		}
 		parent = BPF_CORE_READ(d, d_parent);
+		n = *parts;
 		if (parent == d || n >= PARTS)
 			break;
 		bpf_probe_read_kernel_str((char *)v->names[n & (PARTS - 1)], PART_LEN,
 					  BPF_CORE_READ(d, d_name.name));
-		n++;
+		*parts = n + 1;
 		d = parent;
 	}
-	v->parts = n;
 }
 
 enum what { OPEN, READ, WRITE };
@@ -89,7 +110,6 @@ enum what { OPEN, READ, WRITE };
 static __always_inline int count(struct file *file, __s64 ret, enum what what)
 {
 	__u64 pid = bpf_get_current_pid_tgid() >> 32;
-	__u64 cgroup = bpf_get_current_cgroup_id() | WATCH_CGROUP;
 	struct file_key key = {};
 	struct file_value *v;
 	struct inode *inode;
@@ -97,7 +117,7 @@ static __always_inline int count(struct file *file, __s64 ret, enum what what)
 
 	if (ret < 0 || (ret == 0 && what != OPEN))
 		return 0;
-	if (!bpf_map_lookup_elem(&watch, &pid) && !bpf_map_lookup_elem(&watch, &cgroup))
+	if (!watched())
 		return 0;
 	inode = BPF_CORE_READ(file, f_inode);
 	if ((BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFREG)
@@ -163,4 +183,54 @@ int BPF_PROG(on_writev, struct file *file, const struct iovec *vec, unsigned lon
 	     loff_t *pos, rwf_t flags, ssize_t ret)
 {
 	return count(file, ret, WRITE);
+}
+
+// Below, Linux copies the data itself, without passing it through the program.
+
+SEC("fentry/vfs_copy_file_range")
+int BPF_PROG(on_copy_start, struct file *in)
+{
+	__u64 thread = bpf_get_current_pid_tgid();
+	__u64 file = (__u64)in;
+
+	// NOEXIST: only the outer one counts.
+	if (watched())
+		bpf_map_update_elem(&copying, &thread, &file, BPF_NOEXIST);
+	return 0;
+}
+
+SEC("fexit/vfs_copy_file_range")
+int BPF_PROG(on_copy, struct file *in, loff_t *pos_in, struct file *out, loff_t *pos_out,
+	     size_t len, unsigned int flags, ssize_t ret)
+{
+	__u64 thread = bpf_get_current_pid_tgid();
+	__u64 *file = bpf_map_lookup_elem(&copying, &thread);
+
+	if (!file || *file != (__u64)in)
+		return 0;
+	bpf_map_delete_elem(&copying, &thread);
+	count(in, ret, READ);
+	return count(out, ret, WRITE);
+}
+
+// What sendfile uses.
+SEC("fexit/do_splice_direct")
+int BPF_PROG(on_send, struct file *in, loff_t *ppos, struct file *out, loff_t *opos, size_t len,
+	     unsigned int flags, ssize_t ret)
+{
+	__u64 thread = bpf_get_current_pid_tgid();
+
+	if (bpf_map_lookup_elem(&copying, &thread))
+		return 0;
+	count(in, ret, READ);
+	return count(out, ret, WRITE);
+}
+
+// One of the two is a pipe, which is not counted.
+SEC("fexit/do_splice")
+int BPF_PROG(on_splice, struct file *in, loff_t *off_in, struct file *out, loff_t *off_out,
+	     size_t len, unsigned int flags, ssize_t ret)
+{
+	count(in, ret, READ);
+	return count(out, ret, WRITE);
 }

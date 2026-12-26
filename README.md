@@ -237,9 +237,9 @@ Choose `Also watch my servers` in the same window. It watches the servers on pag
 - **Work waits** shows how long programs had to wait for the CPU, memory or disk. A high number
   means that this part slows the PC down.
 - **Files** counts from the moment you select the app. Files read from memory count too, so it
-  can be more than the real disk traffic. For services and containers,
-  programs that run very short are included. When Linux copies the data by itself, as newer
-  versions of `cp` and `cat` ask it to, you see the file but not how much was read or written.
+  can be more than the real disk traffic. For services and containers, programs that run very
+  short are included. Some kinds of file use are not visible, such as files that an app maps into
+  its memory.
 - **Space** finds folders by their name, so it can be wrong. Check before you delete anything.
 - **GPU:** only Intel and NVIDIA. NVIDIA chips are not woken up to be measured, and may report
   only some processes.
