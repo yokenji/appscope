@@ -157,6 +157,8 @@ pub enum Popup {
 pub enum AlertLine {
     Switch,
     Limit(Rule),
+    /// Whether the servers of the page are watched too.
+    Servers,
     /// Whether this app may give alerts.
     App(String),
     Test,
@@ -1735,11 +1737,25 @@ impl App {
 
     pub fn alert_lines(&self) -> Vec<AlertLine> {
         let mut out = vec![AlertLine::Switch];
-        out.extend(Rule::ALL.map(AlertLine::Limit));
+        out.extend(
+            Rule::ALL
+                .into_iter()
+                .filter(|r| !r.on_server())
+                .map(AlertLine::Limit),
+        );
         // The apps of a server have nothing to do with these alerts.
         let page = self.detail.as_ref().map(|(app, _)| app.clone());
         if let Some(app) = page.or_else(|| self.picked()).filter(|_| self.server.is_none()) {
             out.push(AlertLine::App(app.id));
+        }
+        out.push(AlertLine::Servers);
+        if self.limits.servers {
+            out.extend(
+                Rule::ALL
+                    .into_iter()
+                    .filter(|r| r.on_server())
+                    .map(AlertLine::Limit),
+            );
         }
         out.push(AlertLine::Test);
         out
@@ -1762,6 +1778,10 @@ impl App {
             (_, AlertLine::Switch) if change => return Effect::SwitchAlerts(!*on),
             (KeyCode::Left | KeyCode::Right, AlertLine::Limit(rule)) => {
                 self.limits.step(rule, code == KeyCode::Right);
+                self.save_limits = true;
+            }
+            (_, AlertLine::Servers) if change => {
+                self.limits.servers = !self.limits.servers;
                 self.save_limits = true;
             }
             (_, AlertLine::App(app)) if change => {

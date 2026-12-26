@@ -12,6 +12,7 @@ use appscope_common::protocol::{Request, Response};
 use crate::alerts::{Alert, Engine, Limits, Rule, Told};
 use crate::app::today;
 use crate::config;
+use crate::guard::Guard;
 use crate::source::Client;
 
 /// As often as the service measures when nobody looks at the screen.
@@ -31,11 +32,17 @@ pub fn run(socket: &Path, config: Option<&Path>) -> Result<()> {
     let mut client = None;
     let mut totals_at: Option<Instant> = None;
     let mut waiting: Vec<Alert> = Vec::new();
+    let mut guard = Guard::new();
     while !replaced() {
-        if let Some(new) = config.and_then(config::limits) {
+        if let Some((new, page)) = config.and_then(config::watched) {
+            guard.follow(if new.servers { &page } else { &[] });
             limits = new;
         }
         let before = engine.told.clone();
+        let now = jiff::Timestamp::now().as_second();
+        let servers = guard.look(start.elapsed());
+        waiting.extend(engine.look_at_servers(&limits, start.elapsed(), now, &servers));
+        engine.told.servers = guard.notes();
         let mut round = |again: bool| -> Result<()> {
             if again {
                 client = None;

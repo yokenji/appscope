@@ -42,16 +42,15 @@ pub fn save(path: &Path, theme: ThemeName) -> io::Result<()> {
 
 /// The servers used before, the latest first.
 pub fn servers(path: &Path) -> Vec<Server> {
-    list(path, "servers")
+    servers_in(&table(path), "servers")
 }
 
 /// The servers on the page that compares them.
 pub fn page(path: &Path) -> Vec<Server> {
-    list(path, "page")
+    servers_in(&table(path), "page")
 }
 
-fn list(path: &Path, name: &str) -> Vec<Server> {
-    let table = table(path);
+fn servers_in(table: &toml::Table, name: &str) -> Vec<Server> {
     let list = table.get(name).and_then(|v| v.as_array());
     list.into_iter()
         .flatten()
@@ -105,17 +104,30 @@ fn save_list(path: &Path, name: &str, list: Vec<Server>) -> io::Result<()> {
     write(path, &table)
 }
 
-/// `None` when the file cannot be read, for example because it is being written.
 pub fn limits(path: &Path) -> Option<Limits> {
-    let mut out = Limits::default();
+    watched(path).map(|(limits, _)| limits)
+}
+
+/// The limits, and the servers on the page. `None` when the file cannot be
+/// read, for example because it is being written.
+pub fn watched(path: &Path) -> Option<(Limits, Vec<Server>)> {
     let text = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(out),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Default::default()),
         text => text.ok().filter(|t| !t.is_empty())?,
     };
     let table: toml::Table = text.parse().ok()?;
+    Some((limits_in(&table), servers_in(&table, "page")))
+}
+
+fn limits_in(table: &toml::Table) -> Limits {
+    let mut out = Limits::default();
     let Some(alerts) = table.get("alerts") else {
-        return Some(out);
+        return out;
     };
+    out.servers = alerts
+        .get("servers")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_default();
     for rule in Rule::ALL {
         if let Some(limit) = alerts.get(rule.key()).and_then(|v| v.as_integer()) {
             out.set(rule, limit.clamp(0, 100_000) as u32);
@@ -127,13 +139,16 @@ pub fn limits(path: &Path) -> Option<Limits> {
         .flatten()
         .filter_map(|v| Some(v.as_str()?.to_owned()))
         .collect();
-    Some(out)
+    out
 }
 
 pub fn save_limits(path: &Path, limits: &Limits) -> io::Result<()> {
     let mut alerts = toml::Table::new();
     for rule in Rule::ALL {
         alerts.insert(rule.key().into(), i64::from(limits.get(rule)).into());
+    }
+    if limits.servers {
+        alerts.insert("servers".into(), true.into());
     }
     if !limits.ignore.is_empty() {
         alerts.insert("ignore".into(), limits.ignore.clone().into());
@@ -191,6 +206,8 @@ mod tests {
         mine.set(Rule::Disk, 0);
         mine.set(Rule::Internet, 7);
         mine.switch_app("shop <1>");
+        mine.servers = true;
+        mine.set(Rule::ServerAway, 15);
         save_limits(&path, &mine).unwrap();
         assert_eq!(limits(&path), Some(mine));
         assert_eq!((load(&path), servers(&path).len()), (ThemeName::Minimal, 2));

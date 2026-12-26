@@ -9,7 +9,9 @@ use appscope_common::protocol::AppTotals;
 use appscope_common::{Scope, Snapshot, Traffic};
 use serde::{Deserialize, Serialize};
 
+use crate::fleet::{Health, can_fill_up};
 use crate::format::bytes;
+use crate::guard::Found;
 
 /// The same problem is not told again within this time.
 const AGAIN_AFTER: i64 = 3600;
@@ -28,20 +30,45 @@ pub enum Rule {
     Internet,
     PcMemory,
     Disk,
+    ServerAway,
+    ServerCpu,
+    ServerMemory,
+    ServerDisk,
 }
 
 impl Rule {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Cpu,
         Self::Memory,
         Self::Internet,
         Self::PcMemory,
         Self::Disk,
+        Self::ServerAway,
+        Self::ServerCpu,
+        Self::ServerMemory,
+        Self::ServerDisk,
     ];
+
+    pub fn on_server(self) -> bool {
+        matches!(
+            self,
+            Self::ServerAway | Self::ServerCpu | Self::ServerMemory | Self::ServerDisk
+        )
+    }
 
     /// The name in the config file.
     pub fn key(self) -> &'static str {
-        ["cpu", "memory", "internet_gb", "pc_memory", "disk"][self as usize]
+        [
+            "cpu",
+            "memory",
+            "internet_gb",
+            "pc_memory",
+            "disk",
+            "server_away_minutes",
+            "server_cpu",
+            "server_memory",
+            "server_disk",
+        ][self as usize]
     }
 
     pub fn label(self) -> &'static str {
@@ -51,6 +78,10 @@ impl Rule {
             "An app uses a lot of internet",
             "The memory is almost full",
             "A disk is almost full",
+            "A server cannot be reached",
+            "A server is very busy",
+            "A server's memory is almost full",
+            "A server's disk is almost full",
         ][self as usize]
     }
 
@@ -60,13 +91,15 @@ impl Rule {
             Self::Cpu => &[0, 25, 50, 75, 90],
             Self::Memory => &[0, 25, 50, 75],
             Self::Internet => &[0, 5, 10, 20, 50, 100],
-            Self::PcMemory => &[0, 80, 90, 95],
-            Self::Disk => &[0, 80, 85, 90, 95],
+            Self::PcMemory | Self::ServerMemory => &[0, 80, 90, 95],
+            Self::ServerAway => &[0, 2, 5, 15, 60],
+            Self::ServerCpu => &[0, 50, 75, 90, 95],
+            Self::Disk | Self::ServerDisk => &[0, 80, 85, 90, 95],
         }
     }
 
     fn default(self) -> u32 {
-        [50, 50, 20, 90, 90][self as usize]
+        [50, 50, 20, 90, 90, 5, 90, 90, 90][self as usize]
     }
 
     /// The limit in words.
@@ -76,16 +109,18 @@ impl Rule {
             Self::Cpu => format!("{limit}% of the PC, for 5 minutes"),
             Self::Memory => format!("{limit}% of the PC"),
             Self::Internet => format!("{limit} GB in one day"),
-            Self::PcMemory | Self::Disk => format!("{limit}% used"),
+            Self::ServerAway => format!("for {limit} minutes"),
+            Self::ServerCpu => format!("{limit}% CPU, for 5 minutes"),
+            Self::PcMemory | Self::Disk | Self::ServerMemory | Self::ServerDisk => format!("{limit}% used"),
         }
     }
 
     /// The time over which the average counts, so that a short peak is fine.
     fn window(self) -> Duration {
         Duration::from_secs(match self {
-            Self::Cpu => 300,
-            Self::Memory | Self::PcMemory => 60,
-            Self::Internet | Self::Disk => 0,
+            Self::Cpu | Self::ServerCpu => 300,
+            Self::Memory | Self::PcMemory | Self::ServerMemory => 60,
+            Self::Internet | Self::Disk | Self::ServerAway | Self::ServerDisk => 0,
         })
     }
 }
@@ -93,7 +128,9 @@ impl Rule {
 /// What the user chose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
-    values: [u32; 5],
+    values: [u32; 9],
+    /// Also watch the servers of the page.
+    pub servers: bool,
     /// Apps that never give an alert.
     pub ignore: Vec<String>,
 }
@@ -102,6 +139,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             values: Rule::ALL.map(Rule::default),
+            servers: false,
             ignore: Vec::new(),
         }
     }
@@ -146,6 +184,8 @@ impl Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub rule: Rule,
+    #[serde(default)]
+    pub server: Option<String>,
     /// The app, or where the disk is mounted.
     pub about: String,
     pub title: String,
@@ -164,6 +204,9 @@ pub struct Told {
     pub alerts: Vec<Alert>,
     /// Why alerts do not work now.
     pub problem: Option<String>,
+    /// The servers that are watched, and why one is not right now.
+    #[serde(default)]
+    pub servers: Vec<(String, String)>,
 }
 
 impl Told {
@@ -186,6 +229,7 @@ impl Told {
         fs::rename(new, path)
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> usize {
         self.alerts.iter().filter(|a| a.active).count()
     }
@@ -194,14 +238,24 @@ impl Told {
 /// One thing that is compared with a limit.
 struct Measured {
     rule: Rule,
+    server: Option<String>,
     about: String,
     value: f64,
 }
 
+impl Measured {
+    fn is(&self, rule: Rule, server: Option<&str>, about: &str) -> bool {
+        self.rule == rule && self.server.as_deref() == server && self.about == about
+    }
+}
+
+/// What a measurement is about: the rule, the server, and the app or disk.
+type Key = (Rule, Option<String>, String);
+
 /// Follows the measurements and remembers what was told.
 #[derive(Default)]
 pub struct Engine {
-    windows: HashMap<(Rule, String), VecDeque<(Duration, f64)>>,
+    windows: HashMap<Key, VecDeque<(Duration, f64)>>,
     pub told: Told,
 }
 
@@ -224,17 +278,70 @@ impl Engine {
         today: Option<&[AppTotals]>,
     ) -> Vec<Alert> {
         let measured = measure(limits, s, today);
-        let looked_at = |rule: Rule| rule != Rule::Internet || today.is_some() || limits.get(rule) == 0;
-        let there: HashSet<(Rule, &str)> = measured.iter().map(|m| (m.rule, m.about.as_str())).collect();
-        let gone = |rule: Rule, about: &str| looked_at(rule) && !there.contains(&(rule, about));
-        self.windows.retain(|(rule, about), _| !gone(*rule, about));
+        let looked_at = |rule: Rule, _: Option<&str>| {
+            !rule.on_server() && (rule != Rule::Internet || today.is_some() || limits.get(rule) == 0)
+        };
+        self.judge(limits, now, unix, measured, looked_at, |m, value| {
+            words(m.rule, &m.about, value, s, today)
+        })
+    }
+
+    /// The same for the servers that are watched.
+    pub fn look_at_servers(
+        &mut self,
+        limits: &Limits,
+        now: Duration,
+        unix: i64,
+        servers: &[(String, Found)],
+    ) -> Vec<Alert> {
+        let measured = measure_servers(limits, servers);
+        let found = |name: &str| servers.iter().find(|(n, _)| n == name).map(|(_, f)| f);
+        let looked_at = |rule: Rule, server: Option<&str>| {
+            rule.on_server()
+                && (limits.get(rule) == 0
+                    || match server.map(found) {
+                        // About all of them, or about one that is not watched any more.
+                        None | Some(None) | Some(Some(Found::Fine(_))) => true,
+                        // Told together with the others.
+                        Some(Some(Found::Away { .. })) => false,
+                        // What was full or busy probably still is.
+                        Some(Some(Found::Unknown)) => rule == Rule::ServerAway,
+                    })
+        };
+        self.judge(limits, now, unix, measured, looked_at, |m, value| {
+            server_words(m, value, m.server.as_deref().and_then(found))
+        })
+    }
+
+    /// `looked_at` tells whether something that was not measured is over.
+    fn judge(
+        &mut self,
+        limits: &Limits,
+        now: Duration,
+        unix: i64,
+        measured: Vec<Measured>,
+        looked_at: impl Fn(Rule, Option<&str>) -> bool,
+        words: impl Fn(&Measured, f64) -> (String, String),
+    ) -> Vec<Alert> {
+        let there: HashSet<(Rule, Option<&str>, &str)> = measured
+            .iter()
+            .map(|m| (m.rule, m.server.as_deref(), m.about.as_str()))
+            .collect();
+        let gone = |rule: Rule, server: Option<&str>, about: &str| {
+            looked_at(rule, server) && !there.contains(&(rule, server, about))
+        };
+        self.windows
+            .retain(|(rule, server, about), _| !gone(*rule, server.as_deref(), about));
         for a in &mut self.told.alerts {
-            a.active &= !gone(a.rule, &a.about);
+            a.active &= !gone(a.rule, a.server.as_deref(), &a.about);
         }
         let mut out = Vec::new();
         for m in measured {
             let limit = f64::from(limits.get(m.rule));
-            let window = self.windows.entry((m.rule, m.about.clone())).or_default();
+            let window = self
+                .windows
+                .entry((m.rule, m.server.clone(), m.about.clone()))
+                .or_default();
             let Some(value) = average(window, m.rule.window(), now, m.value) else {
                 continue;
             };
@@ -242,18 +349,20 @@ impl Engine {
                 .told
                 .alerts
                 .iter_mut()
-                .rfind(|a| a.rule == m.rule && a.about == m.about);
+                .rfind(|a| m.is(a.rule, a.server.as_deref(), &a.about));
             match before {
                 Some(a) if a.active => {
-                    let margin = if m.rule == Rule::Internet { 0.0 } else { MARGIN };
+                    let exact = matches!(m.rule, Rule::Internet | Rule::ServerAway);
+                    let margin = if exact { 0.0 } else { MARGIN };
                     a.active = value >= limit - margin;
                 }
                 _ if value < limit => {}
                 Some(a) if unix - a.at < AGAIN_AFTER => a.active = true,
                 _ => {
-                    let (title, text) = words(m.rule, &m.about, value, s, today);
+                    let (title, text) = words(&m, value);
                     let alert = Alert {
                         rule: m.rule,
+                        server: m.server,
                         about: m.about,
                         title,
                         text,
@@ -313,6 +422,7 @@ fn measure(limits: &Limits, s: &Snapshot, today: Option<&[AppTotals]>) -> Vec<Me
         if limits.get(rule) > 0 {
             out.push(Measured {
                 rule,
+                server: None,
                 about: about.to_owned(),
                 value,
             });
@@ -330,12 +440,99 @@ fn measure(limits: &Limits, s: &Snapshot, today: Option<&[AppTotals]>) -> Vec<Me
     }
     add(Rule::PcMemory, "", share(s.system.mem_used, s.system.mem_total));
     for f in &s.system.filesystems {
-        // Discs and packed programs are always full.
-        if !matches!(f.kind.as_str(), "iso9660" | "udf" | "squashfs" | "erofs") {
+        if can_fill_up(f) {
             add(Rule::Disk, &f.mount, share(f.used, f.total));
         }
     }
     out
+}
+
+fn measure_servers(limits: &Limits, servers: &[(String, Found)]) -> Vec<Measured> {
+    let mut out = Vec::new();
+    let mut add = |rule: Rule, server: Option<&str>, about: &str, value: f64| {
+        if limits.get(rule) > 0 {
+            out.push(Measured {
+                rule,
+                server: server.map(str::to_owned),
+                about: about.to_owned(),
+                value,
+            });
+        }
+    };
+    let away = servers.iter().filter_map(|(name, f)| match f {
+        Found::Away { minutes, .. } => Some((name.as_str(), *minutes)),
+        _ => None,
+    });
+    let away: Vec<_> = away.collect();
+    if away.len() > 1 && away.len() == servers.len() {
+        // More likely one problem than many.
+        let least = away.iter().map(|(_, m)| *m).fold(f64::MAX, f64::min);
+        add(Rule::ServerAway, None, "", least);
+    } else {
+        for (name, minutes) in away {
+            add(Rule::ServerAway, Some(name), "", minutes);
+        }
+    }
+    for (name, found) in servers {
+        if let Found::Fine(h) = found {
+            add(Rule::ServerCpu, Some(name), "", h.cpu);
+            add(Rule::ServerMemory, Some(name), "", h.memory * 100.0);
+            for d in &h.disks {
+                add(Rule::ServerDisk, Some(name), &d.mount, share(d.used, d.total));
+            }
+        }
+    }
+    out
+}
+
+fn server_words(m: &Measured, value: f64, found: Option<&Found>) -> (String, String) {
+    let name = m.server.as_deref().unwrap_or_default();
+    let nothing = Health::default();
+    let health = match found {
+        Some(Found::Fine(h)) => h,
+        _ => &nothing,
+    };
+    match (m.rule, found) {
+        (Rule::ServerAway, Some(Found::Away { why, .. })) => (
+            format!("{name} cannot be reached"),
+            format!(
+                "For {value:.0} minutes now. SSH says: {}",
+                why.strip_prefix("ssh: ").unwrap_or(why)
+            ),
+        ),
+        (Rule::ServerAway, _) => (
+            "None of your servers can be reached".into(),
+            format!("For {value:.0} minutes now. It may be your own internet connection."),
+        ),
+        (Rule::ServerCpu, _) => {
+            let most = health.busiest.as_ref();
+            let most = most.map_or_else(String::new, |a| format!(" Now the busiest is {}.", a.id));
+            (
+                format!("{name} is very busy"),
+                format!("{value:.0}% CPU during the last 5 minutes.{most}"),
+            )
+        }
+        (Rule::ServerMemory, _) => (
+            format!("The memory of {name} is almost full"),
+            memory_text(value, &health.largest),
+        ),
+        _ => {
+            let d = health.disks.iter().find(|d| d.mount == m.about);
+            let (used, total) = d.map_or((0, 0), |d| (d.used, d.total));
+            (
+                format!("The disk {} of {name} is almost full", m.about),
+                format!("{value:.0}% used: {} of {}.", bytes(used), bytes(total)),
+            )
+        }
+    }
+}
+
+fn memory_text(value: f64, largest: &[(String, u64)]) -> String {
+    let most: Vec<String> = largest
+        .iter()
+        .map(|(app, memory)| format!("{app} ({})", bytes(*memory)))
+        .collect();
+    format!("{value:.0}% used, most of it by {}.", most.join(" and "))
 }
 
 fn words(rule: Rule, about: &str, value: f64, s: &Snapshot, today: Option<&[AppTotals]>) -> (String, String) {
@@ -365,20 +562,12 @@ fn words(rule: Rule, about: &str, value: f64, s: &Snapshot, today: Option<&[AppT
                 ),
             )
         }
-        Rule::PcMemory => {
-            let mut apps: Vec<_> = s.apps.iter().collect();
-            apps.sort_by_key(|a| std::cmp::Reverse(a.memory));
-            let most: Vec<String> = apps
-                .iter()
-                .take(2)
-                .map(|a| format!("{} ({})", a.id.id, bytes(a.memory)))
-                .collect();
-            (
-                "The memory of this PC is almost full".into(),
-                format!("{value:.0}% used, most of it by {}.", most.join(" and ")),
-            )
-        }
-        Rule::Disk => {
+        Rule::PcMemory => (
+            "The memory of this PC is almost full".into(),
+            memory_text(value, &Health::of(s).largest),
+        ),
+        // The others have words of their own.
+        _ => {
             let f = s.system.filesystems.iter().find(|f| f.mount == about);
             let (used, total) = f.map_or((0, 0), |f| (f.used, f.total));
             (
@@ -548,6 +737,96 @@ mod tests {
         assert_eq!(look(9, Some(&much)), (vec![], 1));
         assert_eq!(look(25, Some(&[])), (vec![], 0));
         assert_eq!(look(40, Some(&much)), (vec![text], 1));
+    }
+
+    fn server(cpu: f64, memory: f64, disk: u64) -> Found {
+        Found::Fine(Box::new(Health {
+            cpu,
+            memory,
+            disks: vec![Filesystem {
+                mount: "/data".into(),
+                kind: "ext4".into(),
+                total: 100 * G,
+                used: disk * G,
+            }],
+            largest: vec![("postgres".into(), 3 * G)],
+            ..Health::default()
+        }))
+    }
+
+    fn away(minutes: f64) -> Found {
+        Found::Away {
+            minutes,
+            why: "ssh: Connection timed out".into(),
+        }
+    }
+
+    /// Looks every ten seconds, and gives the titles of the alerts.
+    fn servers(e: &mut Engine, from: u64, to: u64, list: &[(&str, Found)]) -> Vec<String> {
+        let list: Vec<_> = list.iter().map(|(n, f)| ((*n).to_owned(), f.clone())).collect();
+        let mut out = Vec::new();
+        for t in (from..to).step_by(10) {
+            let new = e.look_at_servers(&Limits::default(), Duration::from_secs(t), t as i64, &list);
+            out.extend(new.into_iter().map(|a| a.title));
+        }
+        out
+    }
+
+    #[test]
+    fn servers_are_told_apart_and_next_to_this_pc() {
+        let mut e = Engine::default();
+        let list = [("web", server(97.0, 0.95, 40)), ("nas", server(5.0, 0.2, 93))];
+        let told = servers(&mut e, 0, 1000, &list);
+        assert_eq!(
+            told,
+            [
+                "The disk /data of nas is almost full",
+                "The memory of web is almost full",
+                "web is very busy"
+            ]
+        );
+        let text = |e: &Engine, i: usize| e.told.alerts[i].text.clone();
+        assert_eq!(text(&e, 1), "95% used, most of it by postgres (3.0G).");
+        // What happens on this PC has no influence, and the other way around.
+        run(&mut e, &Limits::default(), 1000, 1100, &pc(5.0));
+        assert_eq!(e.told.active(), 3);
+        // Without a connection nothing is known, so it stays as it was.
+        servers(
+            &mut e,
+            1100,
+            1200,
+            &[("web", Found::Unknown), ("nas", server(5.0, 0.2, 10))],
+        );
+        assert_eq!(e.told.active(), 2);
+        // Taken off the page.
+        servers(&mut e, 1200, 1210, &[("nas", server(5.0, 0.2, 10))]);
+        assert_eq!(e.told.active(), 0);
+    }
+
+    #[test]
+    fn a_server_that_is_away_is_told_after_the_limit() {
+        let mut e = Engine::default();
+        let fine = || server(1.0, 0.1, 10);
+        assert!(servers(&mut e, 0, 10, &[("web", away(4.9)), ("nas", fine())]).is_empty());
+        let told = servers(&mut e, 10, 60, &[("web", away(5.0)), ("nas", fine())]);
+        assert_eq!(told, ["web cannot be reached"]);
+        assert_eq!(
+            e.told.alerts[0].text,
+            "For 5 minutes now. SSH says: Connection timed out"
+        );
+        assert!(servers(&mut e, 60, 100, &[("web", fine()), ("nas", fine())]).is_empty());
+        assert_eq!(e.told.active(), 0);
+        // All at once is one problem, and the only server is told by its name.
+        let told = servers(&mut e, 100, 200, &[("a", away(6.0)), ("b", away(5.5))]);
+        assert_eq!(told, ["None of your servers can be reached"]);
+        servers(&mut e, 200, 210, &[("a", fine()), ("b", away(0.0))]);
+        assert_eq!(e.told.active(), 0);
+        assert_eq!(
+            servers(&mut e, 210, 250, &[("c", away(9.0))]),
+            ["c cannot be reached"]
+        );
+        servers(&mut e, 250, 260, &[]);
+        assert_eq!(e.told.active(), 0);
     }
 
     #[test]

@@ -40,6 +40,8 @@ install -D -m 0644 "$root/packaging/appscope-alerts.service" /etc/systemd/user/a
 
 systemctl daemon-reload
 systemctl --user --machine="$uid@.host" daemon-reload 2>/dev/null || true
+# Only when alerts are on: continue with the new version.
+systemctl --user --machine="$uid@.host" try-restart appscope-alerts.service 2>/dev/null || true
 systemctl enable --quiet appscoped.service
 systemctl restart appscoped.service
 sleep 2

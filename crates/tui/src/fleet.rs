@@ -8,16 +8,44 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use appscope_common::{AppId, AppKind, Snapshot, Traffic};
+use appscope_common::{AppId, AppKind, Filesystem, Snapshot, Traffic};
 
 use crate::remote::{self, Link, Server};
 use crate::source::{self, Command, Update};
 
-const EVERY: Duration = Duration::from_secs(5);
 /// The first numbers say nothing yet about the CPU, so the next ones come soon.
 const FIRST: Duration = Duration::from_secs(1);
 const AT_ONCE: usize = 4;
-const RETRY: [u64; 4] = [5, 10, 30, 60];
+
+/// How often to do things.
+struct Pace {
+    look: Duration,
+    /// Seconds until the next attempts to connect.
+    retry: &'static [u64],
+    /// Try again after this time when only the user can help.
+    ask_again: Option<Duration>,
+    /// Do not share connections with other programs.
+    alone: bool,
+}
+
+/// For someone who looks at the page.
+static PAGE: Pace = Pace {
+    look: Duration::from_secs(5),
+    retry: &[5, 10, 30, 60],
+    ask_again: None,
+    alone: false,
+};
+
+/// For the background, all day long.
+static QUIET: Pace = Pace {
+    look: Duration::from_secs(30),
+    retry: &[
+        10, 30, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 300,
+    ],
+    // Seldom enough not to be locked out.
+    ask_again: Some(Duration::from_secs(3600)),
+    alone: true,
+};
 
 /// How a machine is doing, in one line.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -30,6 +58,15 @@ pub struct Health {
     pub disk: Option<(String, f64)>,
     pub net: Traffic,
     pub busiest: Option<AppId>,
+    /// All disks that can fill up.
+    pub disks: Vec<Filesystem>,
+    /// The apps with the most memory, and how much.
+    pub largest: Vec<(String, u64)>,
+}
+
+/// Discs and packed programs are always full.
+pub fn can_fill_up(f: &Filesystem) -> bool {
+    !matches!(f.kind.as_str(), "iso9660" | "udf" | "squashfs" | "erofs")
 }
 
 impl Health {
@@ -40,6 +77,9 @@ impl Health {
         // On a quiet server our own helper would be the busiest.
         let other = |id: &AppId| id.kind != AppKind::Kernel && id.id != "appscope-helper";
         let apps = s.apps.iter().filter(|a| a.cpu > 0.0 && other(&a.id));
+        let mut largest: Vec<_> = s.apps.iter().map(|a| (a.id.id.clone(), a.memory)).collect();
+        largest.sort_by_key(|(_, memory)| std::cmp::Reverse(*memory));
+        largest.truncate(2);
         Self {
             cpu: system.cpu.into(),
             memory: share(system.mem_used, system.mem_total),
@@ -48,6 +88,13 @@ impl Health {
                 .max_by(|a, b| a.1.total_cmp(&b.1)),
             net: system.net,
             busiest: apps.max_by(|a, b| a.cpu.total_cmp(&b.cpu)).map(|a| a.id.clone()),
+            disks: system
+                .filesystems
+                .iter()
+                .filter(|f| can_fill_up(f))
+                .cloned()
+                .collect(),
+            largest,
         }
     }
 }
@@ -68,7 +115,7 @@ pub enum State {
 }
 
 /// What to do after a connection failed for the so many-th time.
-fn failed(why: &str, times: usize) -> State {
+fn failed(why: &str, times: usize, retry: &[u64]) -> State {
     if why.contains(remote::NEEDS_PASSWORD) {
         return State::Asks("needs your sudo password");
     }
@@ -82,7 +129,7 @@ fn failed(why: &str, times: usize) -> State {
     if remote::refused(why) {
         return State::Asks("needs you to log in");
     }
-    let wait = RETRY[times.min(RETRY.len() - 1)];
+    let wait = retry[times.min(retry.len() - 1)];
     State::Failed {
         why: why.to_owned(),
         retry: (!remote::hopeless(why)).then(|| Instant::now() + Duration::from_secs(wait)),
@@ -96,6 +143,8 @@ enum Order {
     Tried(u32, Result<Link>),
     /// Show everything of this server until the other side hangs up.
     Open(Receiver<Command>, Sender<Update>),
+    /// Do not wait for the next attempt.
+    Hurry,
     Stop,
 }
 
@@ -144,6 +193,7 @@ pub struct Fleet {
     gate: Arc<Gate>,
     last_id: u32,
     started: bool,
+    pace: &'static Pace,
 }
 
 impl Fleet {
@@ -156,6 +206,7 @@ impl Fleet {
             gate: Arc::default(),
             last_id: 0,
             started: false,
+            pace: &PAGE,
         };
         for server in servers {
             fleet.add(server);
@@ -163,12 +214,27 @@ impl Fleet {
         fleet
     }
 
+    /// For the background program.
+    pub fn quiet() -> Self {
+        Self {
+            pace: &QUIET,
+            ..Self::new(Vec::new())
+        }
+    }
+
+    /// Something changed, so the servers without a connection may answer now.
+    pub fn hurry(&self) {
+        for orders in self.members.iter().filter_map(|m| m.orders.as_ref()) {
+            let _ = orders.send(Order::Hurry);
+        }
+    }
+
     /// Connects to all of them. Does nothing the next times.
     pub fn start(&mut self) {
         self.started = true;
         for m in &mut self.members {
             if m.orders.is_none() {
-                m.orders = Some(work(m, &self.tell, &self.gate, true));
+                m.orders = Some(work(m, &self.tell, &self.gate, true, self.pace));
             }
         }
     }
@@ -232,7 +298,7 @@ impl Fleet {
         m.server = server.clone();
         let orders = match m.orders.take() {
             Some(orders) => orders,
-            None => work(m, &self.tell, &self.gate, false),
+            None => work(m, &self.tell, &self.gate, false, self.pace),
         };
         // Its thread only ends after `Stop`.
         let _ = orders.send(Order::Use(Box::new(server.clone()), link));
@@ -250,7 +316,13 @@ impl Fleet {
 }
 
 /// Starts the thread of one server.
-fn work(m: &Member, tell: &Sender<News>, gate: &Arc<Gate>, connect: bool) -> Sender<Order> {
+fn work(
+    m: &Member,
+    tell: &Sender<News>,
+    gate: &Arc<Gate>,
+    connect: bool,
+    pace: &'static Pace,
+) -> Sender<Order> {
     let (orders, todo) = channel();
     let worker = Worker {
         id: m.id,
@@ -262,7 +334,9 @@ fn work(m: &Member, tell: &Sender<News>, gate: &Arc<Gate>, connect: bool) -> Sen
         fresh: true,
         attempt: 0,
         failures: 0,
+        asks: false,
         due: connect.then(Instant::now),
+        pace,
     };
     thread::spawn(move || worker.run(&todo));
     orders
@@ -279,8 +353,11 @@ struct Worker {
     fresh: bool,
     attempt: u32,
     failures: usize,
+    /// Only the user can go on.
+    asks: bool,
     /// When to do something again; `None` waits for an order.
     due: Option<Instant>,
+    pace: &'static Pace,
 }
 
 impl Worker {
@@ -311,6 +388,13 @@ impl Worker {
                         }
                     }
                 }
+                Ok(Order::Hurry) => {
+                    // Not when an attempt is running, or when only the user can help.
+                    if self.link.is_none() && self.due.is_some() && !self.asks {
+                        self.failures = 0;
+                        self.due = Some(Instant::now());
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) if self.link.is_some() => self.look(),
                 Err(RecvTimeoutError::Timeout) => self.connect(),
             }
@@ -332,12 +416,14 @@ impl Worker {
 
     fn lost(&mut self, why: &str) {
         self.link = None;
-        let state = failed(why, self.failures);
+        let state = failed(why, self.failures, self.pace.retry);
         self.failures += 1;
-        self.due = match &state {
+        let soon = match &state {
             State::Failed { retry, .. } => *retry,
             _ => None,
         };
+        self.asks = soon.is_none();
+        self.due = soon.or_else(|| Some(Instant::now() + self.pace.ask_again?));
         self.say(state);
     }
 
@@ -349,10 +435,15 @@ impl Worker {
         let (id, attempt) = (self.id, self.attempt);
         let (server, gate) = (self.server.clone(), self.gate.clone());
         let (me, tell) = (self.me.clone(), self.tell.clone());
+        let alone = self.pace.alone;
         thread::spawn(move || {
             let result = gate.pass(|| {
                 let _ = tell.send((id, State::Connecting));
-                remote::reconnect(&server)
+                if alone {
+                    remote::reconnect_alone(&server)
+                } else {
+                    remote::reconnect(&server)
+                }
             });
             let _ = me.send(Order::Tried(attempt, result));
         });
@@ -368,7 +459,7 @@ impl Worker {
             }
             Ok(snapshot) => {
                 self.failures = 0;
-                self.due = Some(Instant::now() + EVERY);
+                self.due = Some(Instant::now() + self.pace.look);
                 self.say(State::Connected(Health::of(&snapshot)));
             }
             Err(e) => {
@@ -389,7 +480,7 @@ mod tests {
 
     #[test]
     fn only_useful_attempts_are_repeated() {
-        let wait = |why, times| match failed(why, times) {
+        let wait = |why, times| match failed(why, times, PAGE.retry) {
             State::Failed { retry: Some(at), .. } => Some((at - Instant::now()).as_secs_f64().round() as u64),
             _ => None,
         };
@@ -405,7 +496,7 @@ mod tests {
             ("Host key verification failed.", "is new for SSH"),
             (remote::changed_key(), "has another key than before"),
         ] {
-            assert_eq!(failed(why, 0), State::Asks(asks));
+            assert_eq!(failed(why, 0, PAGE.retry), State::Asks(asks));
         }
     }
 

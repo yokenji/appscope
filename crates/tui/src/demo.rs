@@ -216,6 +216,7 @@ pub fn fleet() -> Vec<(Server, State)> {
                 kind: AppKind::Service,
                 id: app.into(),
             }),
+            ..Default::default()
         })
     };
     vec![

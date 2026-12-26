@@ -1,6 +1,6 @@
 # Runs as you, not as root. Turned on and off with the key a in appscope.
 [Unit]
-Description=AppScope alerts: desktop notifications about apps, memory and disks
+Description=AppScope alerts: desktop notifications about this PC and your servers
 Documentation=file:/usr/local/share/doc/appscope/README.md
 PartOf=graphical-session.target
 After=graphical-session.target
@@ -12,9 +12,11 @@ ExecStart=/usr/local/bin/appscope --alerts
 Restart=always
 RestartSec=5
 Nice=10
-MemoryMax=64M
+# Every server that is watched has its own ssh.
+MemoryMax=256M
 NoNewPrivileges=yes
-RestrictAddressFamilies=AF_UNIX
+# The network is only for ssh, when servers are watched.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native

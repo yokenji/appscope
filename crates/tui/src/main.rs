@@ -9,6 +9,7 @@ mod files;
 mod fleet;
 mod format;
 mod gpu;
+mod guard;
 mod kill;
 mod logs;
 mod remote;

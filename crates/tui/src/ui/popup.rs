@@ -10,6 +10,7 @@ use super::widgets::{cut, cut_start, panel, scrollbar, title};
 use crate::app::{AlertLine, App, Place, Popup};
 use crate::remote::{Rights, clean};
 use crate::theme::{Theme, ThemeName};
+use crate::ui::count;
 
 const HELP: &[(&str, &str)] = &[
     ("/", "Search by name, command, user, PID or :port"),
@@ -88,7 +89,7 @@ fn verb(add: bool) -> &'static str {
 const LAST_ALERTS: usize = 4;
 
 /// The limits, and what was told last.
-fn alerts(app: &App, on: bool, selected: usize) -> Vec<Line<'static>> {
+fn alerts(app: &App, on: bool, selected: usize, screen: Rect) -> Vec<Line<'static>> {
     let t = &app.theme;
     let mut out = Vec::new();
     let all = app.alert_lines();
@@ -105,6 +106,15 @@ fn alerts(app: &App, on: bool, selected: usize) -> Vec<Line<'static>> {
                 let ignored = app.limits.ignores(app_id);
                 let value = if ignored { "never" } else { "yes" };
                 (format!("Alerts about {}", cut(app_id, 18)), value.into())
+            }
+            AlertLine::Servers => {
+                let sign = if app.limits.servers { "x" } else { " " };
+                let value = match app.fleet.len() {
+                    _ if app.server.is_some() => "those on page 5".into(),
+                    0 => "first add one on page 5".into(),
+                    n => format!("{} on page 5", count(n, "server", "servers")),
+                };
+                (format!("[{sign}] Also watch my servers"), value)
             }
             AlertLine::Test => ("Send a test notification".into(), String::new()),
         };
@@ -133,7 +143,30 @@ fn alerts(app: &App, on: bool, selected: usize) -> Vec<Line<'static>> {
         out.push(Line::styled(text, Style::new().fg(t.warn)));
         out.push(Line::raw(""));
     }
-    for a in app.told.alerts.iter().rev().take(LAST_ALERTS) {
+    if on && app.limits.servers {
+        let bad: Vec<_> = app
+            .told
+            .servers
+            .iter()
+            .filter(|(_, note)| !note.is_empty())
+            .collect();
+        // One line each, and the page shows the rest.
+        for (name, note) in bad.iter().take(2) {
+            let text = format!("! {}: {}", cut(&clean(name), 24), cut(&clean(note), 42));
+            out.push(Line::styled(text, Style::new().fg(t.warn)));
+        }
+        if bad.len() > 2 {
+            out.push(Line::styled(format!("  and {} more", bad.len() - 2), t.dimmed()));
+        }
+        if !bad.is_empty() {
+            out.push(Line::raw(""));
+        }
+    }
+    // The choices matter more than what was told before. Below come an empty
+    // line and the keys, and around it the frame.
+    let room = (screen.height as usize).saturating_sub(out.len() + 4) / 2;
+    let recent = app.told.alerts.len().min(LAST_ALERTS).min(room);
+    for a in app.told.alerts.iter().rev().take(recent) {
         let at = jiff::Timestamp::from_second(a.at).unwrap_or_default();
         let at = at.to_zoned(app.zone.clone()).strftime("%a %H:%M").to_string();
         let (sign, style) = if a.active {
@@ -150,7 +183,7 @@ fn alerts(app: &App, on: bool, selected: usize) -> Vec<Line<'static>> {
             t.dimmed(),
         ));
     }
-    if !app.told.alerts.is_empty() {
+    if recent > 0 {
         out.push(Line::raw(""));
     }
     out.push(Line::styled("↑↓ choose   ← → change   Esc close", t.dimmed()));
@@ -393,9 +426,7 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
             }
             (format!("Connecting to {}", cut(name, 40)), lines)
         }
-        Some(Popup::Alerts { on, selected }) => {
-            ("Alerts for this PC".to_owned(), alerts(app, *on, *selected))
-        }
+        Some(Popup::Alerts { on, selected }) => ("Alerts".to_owned(), alerts(app, *on, *selected, screen)),
         Some(Popup::Remove { server, yes }) => {
             let lines = vec![
                 Line::raw("Its connection is closed. Nothing changes on the server."),

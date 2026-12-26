@@ -49,6 +49,12 @@ impl Links {
         self.kinds.get(name).copied().unwrap_or(LinkKind::Other)
     }
 
+    /// The names of all interfaces of this kind.
+    pub fn named(&self, kind: LinkKind) -> Vec<String> {
+        let mine = self.kinds.iter().filter(|(_, k)| **k == kind);
+        mine.map(|(name, _)| name.clone()).collect()
+    }
+
     fn route(&self, to: Ipv4Addr, direct: bool) -> Option<&str> {
         let to = u32::from(to);
         let fits = |r: &&Route| to & r.mask == r.net && (r.direct || !direct);

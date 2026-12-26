@@ -148,7 +148,7 @@ impl Server {
         }
     }
 
-    fn command(&self, ask: bool) -> Command {
+    fn command(&self, ask: bool, alone: bool) -> Command {
         let mut c = Command::new("ssh");
         // Only this one program: no terminal, agent, windows or port forwarding.
         c.args(["-T", "-a", "-x", "-C"]);
@@ -164,6 +164,10 @@ impl Server {
         }
         if !ask {
             c.args(["-o", "BatchMode=yes"]);
+        }
+        if alone {
+            // Terminals of the user must not depend on the background program.
+            c.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
         }
         if let Some(port) = self.port {
             c.args(["-p", &port.to_string()]);
@@ -215,7 +219,7 @@ pub fn begin(server: Server) -> Connecting {
     let (to, running) = (server.clone(), child.clone());
     thread::spawn(move || {
         // Nobody listens any more after cancelling, and then the link ends too.
-        let _ = done_tx.send(connect(&to, Some(&Asker(events_tx)), &running));
+        let _ = done_tx.send(connect(&to, Some(&Asker(events_tx)), &running, false));
     });
     Connecting {
         server,
@@ -237,12 +241,17 @@ impl Drop for Connecting {
 
 /// Connects without asking anything.
 pub fn reconnect(server: &Server) -> Result<Link> {
-    connect(server, None, &Running::default())
+    connect(server, None, &Running::default(), false)
 }
 
-fn connect(server: &Server, asker: Option<&Asker>, running: &Running) -> Result<Link> {
+/// The same, without sharing the connection with other programs.
+pub fn reconnect_alone(server: &Server) -> Result<Link> {
+    connect(server, None, &Running::default(), true)
+}
+
+fn connect(server: &Server, asker: Option<&Asker>, running: &Running, alone: bool) -> Result<Link> {
     let askpass = asker.map(|a| Askpass::new(a.clone())).transpose()?;
-    let mut command = server.command(asker.is_some());
+    let mut command = server.command(asker.is_some(), alone);
     if let Some(askpass) = &askpass {
         askpass.prepare(&mut command);
     }

@@ -148,9 +148,11 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         buf.set_string(right, area.y, "PAUSED", warn);
         right = right.saturating_sub(2);
     }
-    let active = app.told.active();
-    // These alerts are about this PC only.
-    if active > 0 && app.server.is_none() {
+    // On a server only what is about that server.
+    let here = app.server.as_ref().map(|s| s.label());
+    let shown = |a: &&crate::alerts::Alert| a.active && (here.is_none() || a.server == here);
+    let active = app.told.alerts.iter().filter(shown).count();
+    if active > 0 {
         let text = format!("! {}: a", count(active, "alert", "alerts"));
         let w = text.len() as u16;
         right = right.saturating_sub(w);
@@ -701,6 +703,7 @@ mod tests {
     fn told() -> Told {
         let alert = |rule, title: &str, text: &str, active| Alert {
             rule,
+            server: None,
             about: String::new(),
             title: title.into(),
             text: text.into(),
@@ -723,6 +726,7 @@ mod tests {
                 ),
             ],
             problem: None,
+            servers: Vec::new(),
         }
     }
 
@@ -745,7 +749,7 @@ mod tests {
         ));
         a.show_alerts(true);
         // Without a chosen app there is no line about one.
-        assert_eq!(a.alert_lines().len(), 7);
+        assert_eq!(a.alert_lines().len(), 8);
         press(&mut a, "\u{1b}/chrome\n");
         a.show_alerts(true);
         press(&mut a, "↓→");
@@ -753,7 +757,28 @@ mod tests {
         press(&mut a, "↓↓↓↓↓ ");
         assert!(a.limits.ignores("Google Chrome"));
         insta::assert_snapshot!("alerts", render(&mut a, 120, 34));
-        press(&mut a, "↓↓↓");
+        // The limits for servers only show when they are watched.
+        press(&mut a, "↓ ");
+        assert!(a.limits.servers);
+        press(&mut a, "↓→");
+        assert_eq!(a.limits.get(Rule::ServerAway), 15);
+        a.fleet = crate::demo::fleet();
+        a.told.servers = vec![
+            ("web".into(), String::new()),
+            ("nas".into(), "needs you to log in".into()),
+        ];
+        insta::assert_snapshot!("alerts-servers", render(&mut a, 120, 38));
+        // In a low window the choices and the keys stay complete.
+        let low = render(&mut a, 80, 24);
+        for text in [
+            "Notifications are ON",
+            "Send a test",
+            "nas: needs you",
+            "Esc close",
+        ] {
+            assert!(low.contains(text), "{text}\n{low}");
+        }
+        press(&mut a, "↓↓↓↓↓");
         assert!(matches!(a.key(KeyEvent::from(KeyCode::Enter)), Effect::TestAlert));
         a.told.problem = Some("the service is not running".into());
         assert!(render(&mut a, 80, 24).contains("Alerts do not work now: the service"));

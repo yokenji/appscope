@@ -62,7 +62,8 @@ data and installs nothing.
 `sudo ./packaging/install.sh`.
 
 **Remove:** run `sudo ./packaging/uninstall.sh`. Add `--purge` to delete the saved history too.
-Your settings stay in `~/.config/appscope`.
+Your settings stay in `~/.config/appscope`, and `~/.local/state/appscope` when you had alerts about
+servers.
 
 ## First steps
 
@@ -128,8 +129,8 @@ and busiest app. A `!` marks what is above 90%.
   password. Press `Enter` there to give it. The connection then stays until you quit AppScope.
 - A server that cannot be reached is tried again after 5, 10, 30 and then every 60 seconds.
 
-The numbers are renewed every 5 seconds, and only while AppScope is open. There are no
-notifications about servers.
+The numbers are renewed every 5 seconds, and only while AppScope is open. For notifications, see
+[Alerts about your servers](#alerts-about-your-servers).
 
 On a server there is no history, file list, disk space per app or GPU. Very short TCP
 connections can be missed. The server needs an Intel or AMD processor.
@@ -197,8 +198,29 @@ In the same window, `←` `→` changes a limit or turns it off, and you can sen
 first to turn off alerts about that app only.
 
 - You get one notification per problem, and at most one an hour for the same problem.
-- Alerts are only about this PC, not about servers.
 - They need the AppScope service and a desktop with notifications, such as KDE or GNOME.
+
+### Alerts about your servers
+
+Choose `Also watch my servers` in the same window. It watches the servers on page `5`.
+
+| Alert | Normal limit |
+|---|---|
+| A server cannot be reached | for 5 minutes |
+| A server is very busy | 90% CPU, on average for 5 minutes |
+| A server's memory is almost full | 90% |
+| A server's disk is almost full | 90% |
+
+- **Your PC does the watching**, so it must be on and you must be logged in. While it sleeps or is
+  offline, you get no alerts.
+- **It cannot ask you anything**, so it needs an SSH key without a password, or one that your SSH
+  agent has already unlocked. The window shows which servers it cannot log in to. It tries those
+  again once an hour.
+- **It logs in as a normal user**, never with sudo, and looks every 30 seconds. The server needs
+  nothing installed. It works like watching a server on the screen.
+- **On the road:** a server only counts as down on a network where it was reached before. So you
+  get no alert when your home server cannot be reached from a train.
+- When all servers are gone at once, you get one alert, because then it may be your own internet.
 
 ## Good to know about the numbers
 
@@ -233,7 +255,8 @@ AppScope has two parts:
 On a server, the helper can stop or restart a service or container, but only when you choose that.
 
 With alerts on, `appscope --alerts` also runs in the background, as you and not as root. It is
-a systemd user service, `appscope-alerts`, and looks at the last measurement every 10 seconds.
+a systemd user service, `appscope-alerts`, and looks at the last measurement every 10 seconds. When
+you also watch servers, it keeps an SSH connection to each of them.
 
 Without the service, AppScope still works, but without traffic per app, file list, history and
 alerts.
@@ -243,7 +266,9 @@ The service saves the totals per app and port in `/var/lib/appscope/history.db`:
 
 AppScope sends nothing to the internet, except over SSH to a server you choose. The servers you
 used (address, port, path of the key, sudo or not), your theme and the limits for alerts are saved
-in `~/.config/appscope/config.toml`. The last alerts are kept in memory until you log out.
+in `~/.config/appscope/config.toml`. The last alerts are kept in memory until you log out. With
+alerts about servers, `~/.local/state/appscope/servers.json` remembers on which networks each server
+was reached, as numbers that do not show which network it is.
 
 ## Problems
 
