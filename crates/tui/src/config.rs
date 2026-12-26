@@ -1,4 +1,4 @@
-//! Remembers the theme, the servers used before and the limits for alerts in
+//! Remembers the theme, the servers and the limits for alerts in
 //! `~/.config/appscope/config.toml`.
 
 use std::path::{Path, PathBuf};
@@ -42,8 +42,17 @@ pub fn save(path: &Path, theme: ThemeName) -> io::Result<()> {
 
 /// The servers used before, the latest first.
 pub fn servers(path: &Path) -> Vec<Server> {
+    list(path, "servers")
+}
+
+/// The servers on the page that compares them.
+pub fn page(path: &Path) -> Vec<Server> {
+    list(path, "page")
+}
+
+fn list(path: &Path, name: &str) -> Vec<Server> {
     let table = table(path);
-    let list = table.get("servers").and_then(|v| v.as_array());
+    let list = table.get(name).and_then(|v| v.as_array());
     list.into_iter()
         .flatten()
         .filter_map(|s| {
@@ -66,6 +75,14 @@ pub fn remember(path: &Path, server: &Server) -> io::Result<()> {
     list.retain(|s| !s.same(server));
     list.insert(0, server.clone());
     list.truncate(MAX_SERVERS);
+    save_list(path, "servers", list)
+}
+
+pub fn save_page(path: &Path, servers: Vec<Server>) -> io::Result<()> {
+    save_list(path, "page", servers)
+}
+
+fn save_list(path: &Path, name: &str, list: Vec<Server>) -> io::Result<()> {
     let list = list.into_iter().map(|s| {
         let mut one = toml::Table::new();
         one.insert("host".into(), s.host.into());
@@ -84,7 +101,7 @@ pub fn remember(path: &Path, server: &Server) -> io::Result<()> {
     });
     let list = list.collect();
     let mut table = table(path);
-    table.insert("servers".into(), toml::Value::Array(list));
+    table.insert(name.into(), toml::Value::Array(list));
     write(path, &table)
 }
 
@@ -158,7 +175,16 @@ mod tests {
         for s in [&web, &nas, &root] {
             remember(&path, s).unwrap();
         }
-        assert_eq!(servers(&path), [root, nas]);
+        assert_eq!(servers(&path), [root.clone(), nas.clone()]);
+        // The page keeps its own order, also when a server is used again.
+        assert_eq!(page(&path), []);
+        save_page(&path, vec![nas.clone(), root.clone()]).unwrap();
+        remember(&path, &web).unwrap();
+        remember(&path, &root).unwrap();
+        assert_eq!(
+            (page(&path), servers(&path)),
+            (vec![nas.clone(), root.clone()], vec![root, nas])
+        );
         assert_eq!(load(&path), ThemeName::Minimal);
         assert_eq!(limits(&path), Some(Limits::default()));
         let mut mine = Limits::default();

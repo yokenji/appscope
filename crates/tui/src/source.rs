@@ -282,18 +282,44 @@ pub fn start_remote(
     commands: Receiver<Command>,
     updates: Sender<Update>,
 ) {
-    thread::spawn(move || {
-        let _ = run_remote(&server, link, &commands, &updates);
-    });
+    thread::spawn(move || run_remote(&server, &mut Some(link), &commands, &updates));
 }
 
-fn run_remote(
+/// The helper on the server is not the one that belongs to this program.
+pub const OTHER_VERSION: &str = "the helper has another version";
+
+/// Asks a server for its numbers once.
+pub fn look(link: &mut remote::Link, first: bool) -> Result<Box<Snapshot>> {
+    let mut client = Client {
+        input: &mut link.input,
+        output: &mut link.output,
+    };
+    if first && !client.hello()? {
+        bail!(OTHER_VERSION);
+    }
+    match client.ask(&Request::Snapshot)? {
+        Response::Snapshot(s) => Ok(s),
+        _ => bail!("unexpected answer"),
+    }
+}
+
+/// Runs until the other side of `commands` is gone, and keeps the connection.
+/// Says why when the connection is over.
+pub fn run_remote(
     server: &Server,
-    link: remote::Link,
+    link: &mut Option<remote::Link>,
     commands: &Receiver<Command>,
     updates: &Sender<Update>,
-) -> Sent {
-    let mut link = Some(link);
+) -> Option<String> {
+    follow_remote(server, link, commands, updates).unwrap_or(None)
+}
+
+fn follow_remote(
+    server: &Server,
+    link: &mut Option<remote::Link>,
+    commands: &Receiver<Command>,
+    updates: &Sender<Update>,
+) -> Result<Option<String>, std::sync::mpsc::SendError<Update>> {
     let mut greeted = false;
     let mut lost = Instant::now();
     let mut retry = Instant::now();
@@ -316,10 +342,10 @@ fn run_remote(
                 updates.send(Update::Killed(action, Err(no)))?;
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => next = Instant::now() + EVERY,
         }
-        if let Some(l) = &mut link {
+        if let Some(l) = link {
             match poll_remote(l, &mut greeted, &wanted, &mut logs_found) {
                 Ok(list) => {
                     for update in list {
@@ -327,7 +353,7 @@ fn run_remote(
                     }
                 }
                 Err(_) => {
-                    (link, greeted) = (None, false);
+                    (*link, greeted) = (None, false);
                     lost = Instant::now();
                     retry = lost + EVERY * 2;
                     let text = format!("Lost the connection to {}, trying again…", server.label());
@@ -337,14 +363,15 @@ fn run_remote(
         } else if Instant::now() >= retry {
             match remote::reconnect(server) {
                 Ok(l) => {
-                    link = Some(l);
+                    *link = Some(l);
                     updates.send(Update::Service(None))?;
                 }
                 Err(e) => {
                     let e = e.to_string();
                     // After a refusal, trying again could lock the user out.
                     if remote::refused(&e) || lost.elapsed() >= GIVE_UP_AFTER {
-                        return updates.send(Update::Ended(e));
+                        updates.send(Update::Ended(e.clone()))?;
+                        return Ok(Some(e));
                     }
                     retry = Instant::now() + RECONNECT_EVERY;
                 }
@@ -366,7 +393,7 @@ fn poll_remote(
     let mut out = Vec::new();
     if !*greeted {
         if !client.hello()? {
-            bail!("the helper has another version");
+            bail!(OTHER_VERSION);
         }
         if let Response::Users(u) = client.ask(&Request::Users)? {
             out.push(Update::Users(u));

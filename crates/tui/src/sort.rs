@@ -21,6 +21,8 @@ pub enum List {
     Links,
     Disks,
     FileSystems,
+    /// The page with several servers.
+    Servers,
     /// Always in the order of time.
     Logs,
 }
@@ -39,6 +41,7 @@ impl List {
             Self::Interfaces | Self::Links => "Interfaces",
             Self::Disks => "Disks",
             Self::FileSystems => "Disk space",
+            Self::Servers => "Servers",
             Self::Logs => "Logs",
         }
     }
@@ -57,6 +60,8 @@ impl List {
             Self::Space => Col::Size,
             Self::Disks => Col::Busy,
             Self::FileSystems => Col::Used,
+            // The lines stay where they are while the numbers change.
+            Self::Servers => Col::Name,
             Self::Logs => Col::Started,
         }
     }
@@ -97,6 +102,7 @@ pub enum Col {
     Resent,
     State,
     OpenFiles,
+    Busiest,
 }
 
 impl Col {
@@ -133,6 +139,7 @@ impl Col {
             Self::Resent => "sent again",
             Self::State => "state",
             Self::OpenFiles => "open files",
+            Self::Busiest => "busiest app",
         }
     }
 
@@ -152,6 +159,7 @@ impl Col {
                 | Self::Via
                 | Self::Kind
                 | Self::State
+                | Self::Busiest
         )
     }
 }

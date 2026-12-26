@@ -13,6 +13,7 @@ use ratatui::layout::{Position, Rect};
 use crate::alerts::{Limits, Rule, Told};
 use crate::ask::{Answer, Question};
 use crate::files::{Files, Row};
+use crate::fleet::{Health, State};
 use crate::gpu::{Gpu, GpuUse};
 use crate::kill::{self, Action, Choice, Target};
 use crate::logs::Logs;
@@ -41,12 +42,14 @@ pub enum View {
     Network,
     Disk,
     System,
+    /// This PC and the servers together.
+    Servers,
 }
 
 impl View {
-    pub const ALL: [Self; 4] = [Self::Apps, Self::Network, Self::Disk, Self::System];
+    pub const ALL: [Self; 5] = [Self::Apps, Self::Network, Self::Disk, Self::System, Self::Servers];
     pub fn label(self) -> &'static str {
-        ["Apps", "Network", "Disk", "System"][self as usize]
+        ["Apps", "Network", "Disk", "System", "Servers"][self as usize]
     }
 }
 
@@ -103,6 +106,8 @@ pub enum Popup {
         selected: usize,
         /// As changed by the user; otherwise as it was the last time.
         rights: Option<Rights>,
+        /// To put it on the page with servers, and not to open it.
+        add: bool,
     },
     /// A server that is in no list: name, port and key file.
     OtherServer {
@@ -111,6 +116,12 @@ pub enum Popup {
         field: usize,
         rights: Rights,
         error: Option<String>,
+        add: bool,
+    },
+    /// Take this server off the page?
+    Remove {
+        server: Server,
+        yes: bool,
     },
     /// A connection is being made, and what ssh said last.
     Connecting {
@@ -194,6 +205,10 @@ pub enum Effect {
     Sudo(Action),
     /// Watch this server, or this PC.
     Connect(Option<Server>),
+    /// Leave the server on screen, for the page with all servers.
+    Servers,
+    AddServer(Server),
+    RemoveServer(Server),
     /// For the question of ssh.
     Answer(Answer),
     CancelConnecting,
@@ -222,6 +237,21 @@ pub struct Entry {
     pub net: Traffic,
     pub disk: DiskIo,
     pub top_port: Option<u16>,
+}
+
+/// One line on the page with servers; without a server it is this PC.
+#[derive(Debug, Clone)]
+pub struct FleetRow {
+    pub server: Option<Server>,
+    pub state: State,
+}
+
+impl FleetRow {
+    pub fn name(&self) -> String {
+        self.server
+            .as_ref()
+            .map_or_else(|| "This PC".into(), Server::label)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +325,15 @@ pub struct App {
     pub servers: Vec<(Server, bool)>,
     /// The server that was watched before, to go back to it easily.
     pub previous: Option<Server>,
+    /// The servers on the page, and how they are doing.
+    pub fleet: Vec<(Server, State)>,
+    pub fleet_selected: usize,
+    /// The server on the highlighted line; `None` is this PC.
+    fleet_at: Option<Server>,
+    pub fleet_offset: usize,
+    pub fleet_search: String,
+    /// The server on screen was opened from that page.
+    pub from_page: bool,
     /// Set when the connection to the server is over.
     pub ended: Option<String>,
 
@@ -412,6 +451,12 @@ impl App {
             server: None,
             servers: Vec::new(),
             previous: None,
+            fleet: Vec::new(),
+            fleet_selected: 0,
+            fleet_at: None,
+            fleet_offset: 0,
+            fleet_search: String::new(),
+            from_page: false,
             ended: None,
             theme_name: theme,
             theme: Theme::new(theme),
@@ -832,7 +877,7 @@ impl App {
             port: None,
         };
         match self.view {
-            View::System => Vec::new(),
+            View::System | View::Servers => Vec::new(),
             View::Disk => self.entries().into_iter().map(|e| app(e.id)).collect(),
             View::Network => self
                 .port_rows()
@@ -940,6 +985,8 @@ impl App {
             self.select_file(i);
         } else if self.on_processes_tab() {
             self.select_process(i);
+        } else if self.on_servers() {
+            self.select_server(i);
         } else if self.detail.is_some() || self.view == View::System {
             self.detail_selected = i;
         } else {
@@ -976,7 +1023,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.searching = false;
-                    if !self.search.is_empty() && !self.on_logs_tab() {
+                    if !self.search.is_empty() && !self.on_logs_tab() && !self.on_servers() {
                         self.selected_key = self.current();
                     }
                 }
@@ -993,6 +1040,11 @@ impl App {
                 _ => {}
             }
             return Effect::None;
+        }
+        if self.on_servers()
+            && let Some(effect) = self.servers_key(key.code)
+        {
+            return effect;
         }
         match key.code {
             // On a server this only leaves the server.
@@ -1021,9 +1073,8 @@ impl App {
             KeyCode::Char(c @ '1'..='6') if self.detail.is_some() => {
                 self.set_tab(Tab::ALL[c as usize - '1' as usize]);
             }
-            KeyCode::Char(c @ '1'..='4') => {
-                self.detail = None;
-                self.set_view(View::ALL[c as usize - '1' as usize]);
+            KeyCode::Char(c @ '1'..='5') => {
+                return self.choose_view(View::ALL[c as usize - '1' as usize]);
             }
             KeyCode::Char('t') => {
                 let next = (self.range as usize + 1) % Range::ALL.len();
@@ -1087,8 +1138,9 @@ impl App {
                 self.set_tab(Tab::ALL[next]);
             }
             KeyCode::Tab => {
-                let next = (self.view as usize + 1) % View::ALL.len();
-                self.set_view(View::ALL[next]);
+                // Not by accident away from a server.
+                let n = View::ALL.len() - usize::from(self.server.is_some());
+                self.set_view(View::ALL[(self.view as usize + 1) % n]);
             }
             KeyCode::Right | KeyCode::Left if self.view == View::Apps => {
                 if let Some(k) = self.current() {
@@ -1123,6 +1175,7 @@ impl App {
     pub fn searched(&self) -> &str {
         match &self.logs {
             Some(logs) if self.on_logs_tab() => &logs.search,
+            _ if self.on_servers() => &self.fleet_search,
             _ => &self.search,
         }
     }
@@ -1131,9 +1184,169 @@ impl App {
         if let Some(logs) = self.logs_tab() {
             logs.search = text;
             logs.follow();
+        } else if self.on_servers() {
+            self.fleet_search = text;
+            // The first one that matches.
+            (self.fleet_at, self.fleet_selected) = (None, 0);
         } else {
             self.set_search(text);
         }
+    }
+
+    // ---- the page with servers ----
+
+    pub fn on_servers(&self) -> bool {
+        self.view == View::Servers && self.detail.is_none() && self.server.is_none()
+    }
+
+    /// Where to go back to after a server that is opened now.
+    pub fn on_page(&self) -> bool {
+        self.on_servers() || (self.server.is_some() && self.from_page)
+    }
+
+    /// This PC first and then the servers, as sorted and searched.
+    pub fn fleet_rows(&self) -> Vec<FleetRow> {
+        let mut rows: Vec<FleetRow> = self
+            .fleet
+            .iter()
+            .map(|(server, state)| FleetRow {
+                server: Some(server.clone()),
+                state: state.clone(),
+            })
+            .collect();
+        rows.sort_by_key(FleetRow::name);
+        self.sorting.sort(List::Servers, &mut rows, |col, r| {
+            let State::Connected(h) = &r.state else {
+                return match col {
+                    Col::Name => r.name().as_str().into(),
+                    _ => Value::Unknown,
+                };
+            };
+            match col {
+                Col::Cpu => Value::Number(h.cpu),
+                Col::Memory => Value::Number(h.memory),
+                Col::Used => h.disk.as_ref().map_or(Value::Unknown, |d| Value::Number(d.1)),
+                Col::Down => h.net.received.into(),
+                Col::Up => h.net.sent.into(),
+                Col::Busiest => h
+                    .busiest
+                    .as_ref()
+                    .map_or(Value::Unknown, |a| a.id.as_str().into()),
+                _ => r.name().as_str().into(),
+            }
+        });
+        let here = FleetRow {
+            server: None,
+            state: if self.snapshot.seq == 0 {
+                State::Connecting
+            } else {
+                State::Connected(Health::of(&self.snapshot))
+            },
+        };
+        rows.insert(0, here);
+        let search = self.fleet_search.to_lowercase();
+        let found = |r: &FleetRow| {
+            let name = r.name().to_lowercase();
+            search.split_whitespace().all(|word| name.contains(word))
+        };
+        rows.retain(found);
+        rows
+    }
+
+    /// The lines to draw, with the same server highlighted as before.
+    pub fn follow_server(&mut self) -> Vec<FleetRow> {
+        let rows = self.fleet_rows();
+        let same = |r: &FleetRow| match (&r.server, &self.fleet_at) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.fleet_selected = rows
+            .iter()
+            .position(same)
+            .unwrap_or_else(|| self.fleet_selected.min(rows.len().saturating_sub(1)));
+        rows
+    }
+
+    fn select_server(&mut self, i: usize) {
+        let rows = self.fleet_rows();
+        let i = i.min(rows.len().saturating_sub(1));
+        self.fleet_selected = i;
+        self.fleet_at = rows.into_iter().nth(i).and_then(|r| r.server);
+    }
+
+    /// Highlights the server that was on screen.
+    pub fn back_to_page(&mut self, server: Option<Server>) {
+        self.set_view(View::Servers);
+        self.fleet_at = server;
+    }
+
+    fn servers_key(&mut self, code: KeyCode) -> Option<Effect> {
+        match code {
+            KeyCode::Enter => return Some(self.open_server()),
+            KeyCode::Char('/') => self.searching = true,
+            KeyCode::Char('+') => self.ask_which(true),
+            KeyCode::Char('-') | KeyCode::Delete => {
+                match self.follow_server().into_iter().nth(self.fleet_selected) {
+                    Some(FleetRow { server: Some(s), .. }) => {
+                        self.popup = Some(Popup::Remove {
+                            server: s,
+                            yes: false,
+                        });
+                    }
+                    Some(_) => self.say("This PC always stays on the page".into(), false),
+                    None => {}
+                }
+            }
+            KeyCode::Esc | KeyCode::Backspace => self.search_for(String::new()),
+            // About apps, and there are none on this page.
+            KeyCode::Char('k' | 'f' | 'l' | 'o' | 't' | 'b' | ' ') | KeyCode::Left | KeyCode::Right => {}
+            _ => return None,
+        }
+        Some(Effect::None)
+    }
+
+    fn open_server(&mut self) -> Effect {
+        let Some(row) = self.follow_server().into_iter().nth(self.fleet_selected) else {
+            return Effect::None;
+        };
+        match (row.server, row.state) {
+            (None, _) => {
+                self.set_view(View::Apps);
+                Effect::None
+            }
+            (Some(server), State::Waiting | State::Connecting) => {
+                self.say(
+                    format!("Still connecting to {}, one moment", server.label()),
+                    false,
+                );
+                Effect::None
+            }
+            (Some(server), _) => Effect::Connect(Some(server)),
+        }
+    }
+
+    fn choose_view(&mut self, view: View) -> Effect {
+        self.detail = None;
+        if view == View::Servers && self.server.is_some() {
+            return Effect::Servers;
+        }
+        self.set_view(view);
+        Effect::None
+    }
+
+    /// The lines of the connect window.
+    pub fn places(&self, search: &str, add: bool) -> Vec<Place> {
+        if !add {
+            return places(&self.servers, search);
+        }
+        let there = |s: &Server| self.fleet.iter().any(|(o, _)| o.same(s));
+        let mut out = places(&self.servers, search);
+        out.retain(|p| match p {
+            Place::ThisPc => false,
+            Place::Known(s, _) | Place::Typed(s) => !there(s),
+            Place::Other => true,
+        });
+        out
     }
 
     fn on_files_tab(&self) -> bool {
@@ -1242,6 +1455,9 @@ impl App {
                 step
             };
             logs.scroll(step);
+        } else if self.on_servers() {
+            self.follow_server();
+            self.select_server(self.fleet_selected.saturating_add_signed(step));
         } else if let Some(list) = self.focus {
             self.scroll_by(list, step);
         } else if self.detail.is_some() || self.view == View::System {
@@ -1267,6 +1483,10 @@ impl App {
         if matches!(self.popup, Some(Popup::Alerts { .. })) {
             return self.alerts_key(code);
         }
+        let all = match &self.popup {
+            Some(Popup::Connect { search, add, .. }) => self.places(search, *add),
+            _ => Vec::new(),
+        };
         match &mut self.popup {
             Some(Popup::Kill {
                 choices, selected, ..
@@ -1307,10 +1527,10 @@ impl App {
                 search,
                 selected,
                 rights,
+                add,
             }) => {
-                let list = places(&self.servers, search);
-                let last = list.len() - 1;
-                let place = list.into_iter().nth(*selected).unwrap_or(Place::Other);
+                let last = all.len().saturating_sub(1);
+                let place = all.into_iter().nth(*selected).unwrap_or(Place::Other);
                 match code {
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
@@ -1324,11 +1544,12 @@ impl App {
                     KeyCode::Enter => {
                         let rights = rights.unwrap_or(place.rights());
                         let typed = std::mem::take(search);
+                        let add = *add;
                         self.popup = None;
                         match place {
                             Place::ThisPc => return Effect::Connect(None),
                             Place::Known(server, _) | Place::Typed(server) => {
-                                return Effect::Connect(Some(Server { rights, ..server }));
+                                return chosen(Server { rights, ..server }, add);
                             }
                             Place::Other => {
                                 let fields = match Server::typed(&typed) {
@@ -1344,6 +1565,7 @@ impl App {
                                     field: 0,
                                     rights,
                                     error: None,
+                                    add,
                                 });
                             }
                         }
@@ -1369,6 +1591,7 @@ impl App {
                 field,
                 rights,
                 error,
+                add,
             }) => match code {
                 KeyCode::Up | KeyCode::BackTab => *field = field.saturating_sub(1),
                 KeyCode::Down | KeyCode::Tab => *field = (*field + 1).min(fields.len()),
@@ -1378,8 +1601,9 @@ impl App {
                             rights: *rights,
                             ..server
                         };
+                        let add = *add;
                         self.popup = None;
-                        return Effect::Connect(Some(server));
+                        return chosen(server, add);
                     }
                     Err(e) => *error = Some(e.to_string()),
                 },
@@ -1449,6 +1673,18 @@ impl App {
                 KeyCode::Char(c) if !question.yes_or_no && answer.len() + 4 <= answer.capacity() => {
                     answer.push(c);
                 }
+                _ => {}
+            },
+            Some(Popup::Remove { server, yes }) => match code {
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab => *yes = !*yes,
+                KeyCode::Enter => {
+                    let (server, yes) = (server.clone(), *yes);
+                    self.popup = None;
+                    if yes {
+                        return Effect::RemoveServer(server);
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('q' | 'n') => self.popup = None,
                 _ => {}
             },
             Some(Popup::Message { .. }) => {
@@ -1568,10 +1804,7 @@ impl App {
                     .find(|(r, _)| r.contains(at))
                     .map(|(_, h)| *h);
                 match hit {
-                    Some(Hit::View(v)) => {
-                        self.detail = None;
-                        self.set_view(v);
-                    }
+                    Some(Hit::View(v)) => return self.choose_view(v),
                     Some(Hit::Range(r)) => self.set_range(r),
                     Some(Hit::Tab(t)) => self.set_tab(t),
                     Some(Hit::Sort(list, col)) => self.sorting.choose(list, col),
@@ -1587,6 +1820,13 @@ impl App {
                         self.select_process(i);
                         if again {
                             self.fold_process(KeyCode::Enter);
+                        }
+                    }
+                    Some(Hit::Row(i)) if self.on_servers() => {
+                        let again = i == self.fleet_selected;
+                        self.select_server(i);
+                        if again {
+                            return self.open_server();
                         }
                     }
                     // A second click on the same line opens it.
@@ -1740,12 +1980,17 @@ impl App {
     }
 
     fn ask_server(&mut self) {
+        self.ask_which(false);
+    }
+
+    fn ask_which(&mut self, add: bool) {
         let now = self.server.as_ref().or(self.previous.as_ref());
         let selected = now.and_then(|s| self.servers.iter().position(|(o, _)| o.same(s)));
         self.popup = Some(Popup::Connect {
             search: String::new(),
             rights: None,
-            selected: selected.map_or(0, |i| i + 1),
+            selected: selected.filter(|_| !add).map_or(0, |i| i + 1),
+            add,
         });
     }
 
@@ -1875,6 +2120,14 @@ impl App {
             self.sent = true;
         }
         out
+    }
+}
+
+fn chosen(server: Server, add: bool) -> Effect {
+    if add {
+        Effect::AddServer(server)
+    } else {
+        Effect::Connect(Some(server))
     }
 }
 

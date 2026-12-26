@@ -21,10 +21,12 @@ const SEND: &str = "APPSCOPE-SEND ";
 const ERROR: &str = "APPSCOPE-ERROR ";
 /// The question of sudo, which has no end of line.
 const PASSWORD: &str = "APPSCOPE-PASSWORD";
-const NEEDS_PASSWORD: &str = "sudo needs your password";
+pub const NEEDS_PASSWORD: &str = "sudo needs your password";
 /// How long ssh may take to end after it failed.
 const ENDING: Duration = Duration::from_secs(15);
 const CHANGED: &str = "IDENTIFICATION HAS CHANGED";
+/// Part of what we say about that.
+pub const NOT_THE_SAME: &str = "not the one it had before";
 /// Servers may print a welcome text first, but not endlessly.
 const MAX_WELCOME: usize = 256 << 10;
 
@@ -45,8 +47,10 @@ const SCRIPT: &str = concat!(
     r#"[ "$(wc -c < "$d/$h")" -eq "$size" ] || "#,
     r#"{ echo "APPSCOPE-ERROR the temporary helper did not arrive completely; is the disk full?"; exit 1; }; "#,
     r#"chmod 700 "$d/$h"; "$d/$h" --check 2>/dev/null || continue; "#,
-    r#"[ "$root" = sudo ] && [ "$(id -u)" -ne 0 ] || exec "$d/$h" --serve "$d" $udp; "#,
+    r#"[ "$root" = user ] || [ "$(id -u)" -eq 0 ] && exec "$d/$h" --serve "$d" $udp; "#,
     r#"command -v sudo >/dev/null || { echo "APPSCOPE-ERROR this server has no sudo"; exit 1; }; "#,
+    // Without anyone to ask, a wrong attempt must not be counted against the user.
+    r#"[ "$root" = sudo ] || sudo -n true 2>/dev/null || { echo APPSCOPE-PASSWORD; exit 1; }; "#,
     // Not with exec: when sudo refuses, our file must still be removed.
     r#"sudo -S -p APPSCOPE-PASSWORD "$d/$h" --serve "$d" $udp 2>&1; exit; "#,
     r#"done; echo "APPSCOPE-ERROR this server does not allow a temporary program to start"; exit 1"#,
@@ -273,12 +277,16 @@ fn connect(server: &Server, asker: Option<&Asker>, running: &Running) -> Result<
 /// Says more where ssh is short about something that matters.
 fn explain(last: &str) -> &str {
     if last.contains(CHANGED) {
-        "The key of this server is not the one it had before, so its verification failed. \
-         Was the server installed again? Then remove the old key with ssh-keygen -R and the \
-         name of the server. If not, someone may be listening in: do not connect."
+        changed_key()
     } else {
         last
     }
+}
+
+pub fn changed_key() -> &'static str {
+    "The key of this server is not the one it had before, so its verification failed. \
+     Was the server installed again? Then remove the old key with ssh-keygen -R and the \
+     name of the server. If not, someone may be listening in: do not connect."
 }
 
 /// Does not hold on to the program meanwhile, so that it can be cancelled.
@@ -342,7 +350,11 @@ fn start(
         Heard::Password => bail!("The server did not answer as expected"),
     };
     let helper = helper(&arch)?;
-    let root = if server.rights.sudo { "sudo" } else { "user" };
+    let root = match (server.rights.sudo, asker) {
+        (false, _) => "user",
+        (true, Some(_)) => "sudo",
+        (true, None) => "sudo-without-asking",
+    };
     let udp = if server.rights.udp { "udp" } else { "" };
     writeln!(output, "{} {root} {udp}", helper.len())?;
     output.write_all(&helper)?;
@@ -435,6 +447,19 @@ pub fn refused(error: &str) -> bool {
         "Permission denied",
         "verification failed",
         "authentication failures",
+    ]
+    .iter()
+    .any(|e| error.contains(e))
+}
+
+/// Whether the same will happen again, until the user changes something.
+pub fn hopeless(error: &str) -> bool {
+    [
+        "Not possible",
+        "not supported",
+        "helper for servers is missing",
+        "Cannot start ssh",
+        "another version",
     ]
     .iter()
     .any(|e| error.contains(e))

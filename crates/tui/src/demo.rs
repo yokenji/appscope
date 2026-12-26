@@ -1,9 +1,13 @@
 //! Made-up data for tests and `appscope --demo`.
 
+use std::time::{Duration, Instant};
+
 use appscope_common::logs::{Level, LogLine, LogSource, LogState, LogUpdate};
 use appscope_common::protocol::{AppTotals, FileOps, FileUse, HistoryPoint, PortTotals};
 use appscope_common::*;
 
+use crate::fleet::{Health, State};
+use crate::remote::Server;
 use crate::space::Item;
 
 fn app(kind: AppKind, id: &str, pid: u32, count: u32, cpu: f32, mem_mb: u64) -> App {
@@ -195,6 +199,50 @@ pub fn snapshot(step: u64) -> Snapshot {
         missed_disk: 0,
         udp: UdpCount::Yes,
     }
+}
+
+pub fn fleet() -> Vec<(Server, State)> {
+    let one = |name: &str, state| (Server::new(name, "", "").expect("a good name"), state);
+    let up = |cpu, memory, disk: (&str, f64), down, up, app: &str| {
+        State::Connected(Health {
+            cpu,
+            memory,
+            disk: Some((disk.0.into(), disk.1)),
+            net: Traffic {
+                received: down,
+                sent: up,
+            },
+            busiest: Some(AppId {
+                kind: AppKind::Service,
+                id: app.into(),
+            }),
+        })
+    };
+    vec![
+        one(
+            "web-1",
+            up(61.2, 0.38, ("/", 0.41), 8_800_000, 23_000_000, "nginx"),
+        ),
+        one(
+            "database",
+            up(
+                12.4,
+                0.88,
+                ("/srv/data", 0.93),
+                1_200_000,
+                3_100_000,
+                "postgresql",
+            ),
+        ),
+        one("alice@backup", State::Asks("needs you to log in")),
+        one(
+            "old-server",
+            State::Failed {
+                why: "ssh: connect to host old-server port 22: No route to host".into(),
+                retry: Some(Instant::now() + Duration::from_millis(30_900)),
+            },
+        ),
+    ]
 }
 
 pub fn totals() -> Vec<AppTotals> {

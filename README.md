@@ -6,7 +6,7 @@ SSH, without installing anything there.
 
 ```
  AppScope
- 1 Apps  2 Network  3 Disk  4 System              Live  Today  7 days  30 days
+ 1 Apps  2 Network  3 Disk  4 System  5 Servers   Live  Today  7 days  30 days
 ╭ CPU 61.1% ───────╮╭ Memory 34G/62G ──╮╭ Network 2.1M/s ──╮╭ Disk 11.2M/s ────╮
 │ ⣠⣴⣿⣿⣿⣷⣤⡀         ││ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣀⣀⣀⣀⣀⣀⣀ ││ ↓ 1.9M  ⣶⣿⣿⣿⣿⣿⣶⣶ ││ R 977K  ⣿⣿⣿⣿⣿⣿⣿⣿ │
 │ ⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢀⣠⣶ ││ swap ⣇⣀⣀⣀⣀  2.0G ││         ⣿⣿⣿⣿⣿⣿⣿⣿ ││         ⣿⣿⣿⣿⣿⣿⣿⣿ │
@@ -105,6 +105,20 @@ appscope --ssh user@server --sudo --udp   # and their UDP traffic
 - **Lost connection:** AppScope tries again for 30 seconds, but only if no password is needed.
   Otherwise you go back to your own PC.
 
+### Several servers at once
+
+Press `5` to see your servers below each other, each with its CPU, memory, fullest disk, traffic
+and busiest app. A `!` marks what is above 90%.
+
+- `+` adds a server and `-` takes it off. AppScope remembers which ones are on the page.
+- `Enter` opens a server with all its details, and `q` goes back to the page.
+- Servers with an SSH key connect by themselves. The others say what they need, such as a
+  password. Press `Enter` there to give it. The connection then stays until you quit AppScope.
+- A server that cannot be reached is tried again after 5, 10, 30 and then every 60 seconds.
+
+The numbers are renewed every 5 seconds, and only while AppScope is open. There are no
+notifications about servers.
+
 On a server there is no history, file list, disk space per app or GPU, and you cannot stop
 apps. Very short TCP connections can be missed. The server needs an Intel or AMD processor.
 
@@ -124,12 +138,13 @@ apps. Very short TCP connections can be missed. The server needs an Intel or AMD
 | `k` | Stop or restart an app, service or container; always asks first |
 | `s` `S` | Choose the column to sort by, for every table on screen; reverse the order |
 | `t` | Live, today, 7 days, 30 days |
-| `1`-`4` | On the main screen: Apps, Network, Disk, System |
+| `1`-`5` | On the main screen: Apps, Network, Disk, System, Servers |
+| `+` `-` | On the page Servers: add a server, or take it off |
 | `1`-`6` `Tab` | Inside an app: choose a tab |
 | `c` | Connect to a server |
 | `a` | Alerts, see below |
 | `T` | Choose a theme: Modern dark, Colorful, Minimal |
-| `q` | On a server: disconnect, back to this PC. On this PC: quit |
+| `q` | On a server: back to this PC or to the page Servers. On this PC: quit |
 | `Space` `?` | Pause, help |
 
 The mouse works too: click rows, tabs and column titles, scroll, and pull the scrollbars.

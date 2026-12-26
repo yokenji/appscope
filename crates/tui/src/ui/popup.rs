@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use super::widgets::{cut, cut_start, panel, scrollbar, title};
-use crate::app::{AlertLine, App, Place, Popup, places};
+use crate::app::{AlertLine, App, Place, Popup};
 use crate::remote::{Rights, clean};
 use crate::theme::{Theme, ThemeName};
 
@@ -26,13 +26,14 @@ const HELP: &[(&str, &str)] = &[
     ("k", "Stop or restart an app or service (asks first)"),
     ("s  S", "Choose the column to sort by; reverse the order"),
     ("t", "Live, today, 7 days or 30 days"),
-    ("1 2 3 4", "On the main screen: Apps, Network, Disk, System"),
+    ("1-5", "Apps, Network, Disk, System, Servers"),
+    ("+  -", "On the page Servers: add or take off a server"),
     ("c", "Connect to a server"),
     ("a", "Alerts: notifications on your desktop, and their limits"),
     ("T", "Choose a theme"),
     ("Space", "Pause"),
     ("Esc", "Back, or clear the search"),
-    ("q", "On a server: back to this PC; otherwise quit"),
+    ("q", "On a server: go back; otherwise quit"),
     ("", ""),
     (
         "Mouse",
@@ -80,6 +81,10 @@ fn rights_line(t: &Theme, rights: Rights, root: bool, key: &str) -> Line<'static
 /// Who asks: ssh and sudo each have their own colour, and say their name too.
 fn asker_color(t: &Theme, sudo: bool) -> Color {
     if sudo { t.warn } else { t.accent }
+}
+
+fn verb(add: bool) -> &'static str {
+    if add { "add" } else { "connect" }
 }
 
 const LAST_ALERTS: usize = 4;
@@ -191,6 +196,7 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
             search,
             selected,
             rights,
+            add,
         }) => {
             let room = connect_room(screen);
             let skip = (selected + 1).saturating_sub(room);
@@ -210,12 +216,13 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
                 ]),
                 Line::raw(""),
             ];
-            let all = places(&app.servers, search);
+            let all = app.places(search, *add);
             lines.extend(all.iter().enumerate().skip(skip).take(room).map(|(i, place)| {
                 let (name, note) = match place {
                     Place::ThisPc => ("This PC".to_owned(), ""),
                     Place::Known(s, true) => (s.label(), "used before"),
                     Place::Known(s, false) => (s.label(), "from your SSH config"),
+                    Place::Typed(s) if *add => (s.label(), "add this new server"),
                     Place::Typed(s) => (s.label(), "connect to this new server"),
                     Place::Other => ("Other server…".to_owned(), "with a port or key file"),
                 };
@@ -233,16 +240,22 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
             }
             let esc = if search.is_empty() { "cancel" } else { "clear" };
             lines.push(Line::styled(
-                format!("↑↓ choose   Enter connect   Esc {esc}"),
+                format!("↑↓ choose   Enter {}   Esc {esc}", verb(*add)),
                 t.dimmed(),
             ));
-            ("Connect".to_owned(), lines)
+            let name = if *add {
+                "Add a server to the page"
+            } else {
+                "Connect"
+            };
+            (name.to_owned(), lines)
         }
         Some(Popup::OtherServer {
             fields,
             field,
             rights,
             error,
+            add,
         }) => {
             let labels = [
                 ("Server", "name or user@name"),
@@ -294,7 +307,7 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
                 lines.push(Line::styled(format!("! {e}"), Style::new().fg(t.warn)));
             }
             lines.push(Line::styled(
-                "↑↓ choose a field   Enter connect   Esc cancel",
+                format!("↑↓ choose a field   Enter {}   Esc cancel", verb(*add)),
                 t.dimmed(),
             ));
             ("Other server".to_owned(), lines)
@@ -385,6 +398,17 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
         Some(Popup::Alerts { on, selected }) => {
             ("Alerts for this PC".to_owned(), alerts(app, *on, *selected))
         }
+        Some(Popup::Remove { server, yes }) => {
+            let lines = vec![
+                Line::raw("Its connection is closed. Nothing changes on the server."),
+                Line::raw(""),
+                chosen(!*yes, "No"),
+                chosen(*yes, "Yes"),
+                Line::raw(""),
+                Line::styled("↑↓ choose   Enter answer   Esc cancel", t.dimmed()),
+            ];
+            (format!("Take {} off the page?", cut(&server.label(), 40)), lines)
+        }
         Some(Popup::Message { title, text }) => {
             let lines = vec![
                 Line::raw(text.clone()),
@@ -453,8 +477,13 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     let list = match &app.popup {
         Some(Popup::Sort { choices, selected }) => Some((choices.len(), selected, sort_room(screen), 0)),
-        Some(Popup::Connect { search, selected, .. }) => {
-            let count = places(&app.servers, search).len();
+        Some(Popup::Connect {
+            search,
+            selected,
+            add,
+            ..
+        }) => {
+            let count = app.places(search, *add).len();
             Some((count, selected, connect_room(screen), 2))
         }
         _ => None,

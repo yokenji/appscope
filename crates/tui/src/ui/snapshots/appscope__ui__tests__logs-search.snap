@@ -3,7 +3,7 @@ source: crates/tui/src/ui/mod.rs
 expression: found
 ---
 " AppScope                                                                                                               "
-"   Apps    Network    Disk    System                                                      Live  Today  7 days  30 days  "
+"   Apps    Network    Disk    System    Servers                                           Live  Today  7 days  30 days  "
 " Google Chrome   1 Overview  2 Processes  3 Network  4 Files  5 Space  6 Logs                                           "
 "╭ Logs /home/alice/shop/logs/shop.log (1 of 3) ────────────────────────────────────────────────────────────────────────╮"
 "│ Live  16 of 120 lines with "disk full"                                                                               │"

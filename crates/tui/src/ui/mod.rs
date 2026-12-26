@@ -4,6 +4,7 @@ mod detail;
 mod lists;
 mod logs;
 mod popup;
+mod servers;
 mod system;
 mod widgets;
 
@@ -61,6 +62,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         detail::page(f, app, body);
     } else if app.view == View::System {
         system::page(f, app, body);
+    } else if app.on_servers() {
+        app.side_files = false;
+        servers::page(f, app, body);
     } else {
         app.side_files = false;
         app.follow_selection();
@@ -164,7 +168,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let width: u16 = Range::ALL.iter().map(|r| r.label().len() as u16 + 2).sum();
     let mut right = area.right().saturating_sub(width + 1);
     // A server keeps no history, so there is nothing to choose.
-    if right > x && app.server.is_none() {
+    if right > x && app.server.is_none() && !app.on_servers() {
         for r in Range::ALL {
             let text = format!(" {} ", r.label());
             let w = text.len() as u16;
@@ -422,6 +426,8 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(
                 if app.on_logs_tab() {
                     "  words in the log   Enter done   Esc clear"
+                } else if app.on_servers() {
+                    "  name of a server   Enter done   Esc clear"
                 } else {
                     "  name, command, user, PID or :port   Enter done   Esc clear"
                 },
@@ -445,6 +451,17 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Esc", "back to the list"),
                 ("s", "sort"),
                 ("?", "help"),
+            ]
+        } else if app.on_servers() {
+            &[
+                ("↑↓", "select"),
+                ("Enter", "open"),
+                ("+", "add"),
+                ("-", "take off"),
+                ("/", "search"),
+                ("s", "sort"),
+                ("?", "help"),
+                ("q", "quit"),
             ]
         } else if app.on_logs_tab() {
             &[
@@ -496,7 +513,14 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("?", "help"),
                 ("c", "connect"),
                 ("a", "alerts"),
-                ("q", if server { "back to this PC" } else { "quit" }),
+                (
+                    "q",
+                    match (server, app.from_page) {
+                        (true, true) => "back to the servers",
+                        (true, false) => "back to this PC",
+                        _ => "quit",
+                    },
+                ),
             ]
         };
         let mut spans = vec![Span::raw(" ")];
@@ -1350,6 +1374,120 @@ mod tests {
         press(&mut a, "me@db↓22↓~/.ssh/key");
         insta::assert_snapshot!("other-server", render(&mut a, 80, 24));
         assert_eq!(connect(&mut a, KeyCode::Enter), Some(Some("me@db:22".into())));
+    }
+
+    /// The page with servers, and the lines that are visible on it.
+    fn servers(theme: ThemeName) -> App {
+        let mut a = app(theme);
+        a.fleet = demo::fleet();
+        a.servers = [("web-1", true), ("web-2", false)]
+            .map(|(s, used)| (Server::new(s, "", "").unwrap(), used))
+            .into();
+        press(&mut a, "5");
+        a
+    }
+
+    #[test]
+    fn servers_page_in_every_theme_and_size() {
+        for theme in ThemeName::ALL {
+            for (w, h) in [(80, 24), (130, 24)] {
+                let screen = render(&mut servers(theme), w, h);
+                insta::assert_snapshot!(format!("servers-{}-{w}x{h}", theme.key()), screen);
+            }
+        }
+        for (w, h) in [(50, 14), (60, 20), (300, 90)] {
+            render(&mut servers(ThemeName::ModernDark), w, h);
+        }
+        let mut a = app(ThemeName::ModernDark);
+        press(&mut a, "5");
+        assert!(render(&mut a, 80, 24).contains("Press + to add a server."));
+    }
+
+    #[test]
+    fn servers_page_opens_adds_and_takes_off() {
+        let mut a = servers(ThemeName::ModernDark);
+        let label = |e: Effect| match e {
+            Effect::Connect(Some(s)) => format!("open {}", s.label()),
+            Effect::AddServer(s) => format!("add {}", s.label()),
+            Effect::RemoveServer(s) => format!("remove {}", s.label()),
+            Effect::Servers => "page".into(),
+            Effect::Connect(None) => "this pc".into(),
+            Effect::None => String::new(),
+            _ => "other".into(),
+        };
+        let enter = |a: &mut App| label(a.key(KeyEvent::from(KeyCode::Enter)));
+        // By name, below this PC.
+        render(&mut a, 130, 24);
+        press(&mut a, "↓");
+        assert_eq!(enter(&mut a), "open alice@backup");
+        // The same server stays selected in another order.
+        press(&mut a, "↓s↓\n");
+        assert_eq!(a.sorting.of(List::Servers).0, Col::Cpu);
+        let names = |a: &App| a.fleet_rows().iter().map(|r| r.name()).collect::<Vec<_>>();
+        assert_eq!(
+            names(&a),
+            ["This PC", "web-1", "database", "alice@backup", "old-server"]
+        );
+        assert_eq!(enter(&mut a), "open database");
+
+        press(&mut a, "/web");
+        assert_eq!(names(&a), ["web-1"]);
+        press(&mut a, "\n");
+        assert_eq!((a.search.as_str(), a.selected_key.is_none()), ("", true));
+        assert_eq!(enter(&mut a), "open web-1");
+        press(&mut a, "-");
+        assert!(render(&mut a, 80, 24).contains("Take web-1 off the page?"));
+        assert_eq!(enter(&mut a), "");
+        press(&mut a, "-↓");
+        assert_eq!(enter(&mut a), "remove web-1");
+        press(&mut a, "\u{1b}");
+        assert_eq!(names(&a).len(), 5);
+
+        // Only what is not there yet can be added.
+        press(&mut a, "+");
+        assert!(render(&mut a, 80, 24).contains("Add a server to the page"));
+        assert_eq!(a.places("", true).len(), 2);
+        assert_eq!(enter(&mut a), "add web-2");
+        press(&mut a, "+me@new:2222");
+        assert_eq!(enter(&mut a), "add me@new:2222");
+
+        // Keys about apps do nothing here, and this PC always stays.
+        press(&mut a, "/this\nkflot -");
+        assert!(a.popup.is_none() && a.detail.is_none() && a.on_servers() && !a.paused);
+        assert_eq!((enter(&mut a).as_str(), a.view), ("", View::Apps));
+
+        // On a server the same key goes back to the page, and Tab stays there.
+        a.watch_server(Server::new("web-1", "", "").unwrap());
+        (a.from_page, a.toast) = (true, None);
+        assert!(render(&mut a, 200, 24).contains("q back to the servers"));
+        press(&mut a, "4\t");
+        assert_eq!(a.view, View::Apps);
+        assert_eq!(label(a.key(KeyEvent::from(KeyCode::Char('5')))), "page");
+    }
+
+    #[test]
+    fn a_server_that_is_connecting_is_not_opened_twice() {
+        let mut a = servers(ThemeName::Minimal);
+        a.fleet[0].1 = crate::fleet::State::Connecting;
+        press(&mut a, "/web\n");
+        assert!(matches!(a.key(KeyEvent::from(KeyCode::Enter)), Effect::None));
+        assert!(render(&mut a, 100, 24).contains("Still connecting to web-1"));
+        // A click selects, and a second one opens.
+        press(&mut a, "\u{1b}");
+        render(&mut a, 100, 24);
+        let (at, _) = *a
+            .hits
+            .iter()
+            .rfind(|(_, h)| matches!(h, crate::app::Hit::Row(1)))
+            .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: at.x + 3,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(a.mouse(click), Effect::None));
+        assert!(matches!(a.mouse(click), Effect::Connect(Some(_))));
     }
 
     #[test]

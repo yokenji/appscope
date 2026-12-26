@@ -6,6 +6,7 @@ mod ask;
 mod config;
 mod demo;
 mod files;
+mod fleet;
 mod format;
 mod gpu;
 mod kill;
@@ -28,6 +29,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use app::{App, Effect};
 use appscope_common::protocol;
+use fleet::Fleet;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use ratatui::crossterm::execute;
@@ -148,14 +150,28 @@ impl Start {
         }
     }
 
-    fn server(&self, server: &remote::Server, link: remote::Link, theme: theme::ThemeName) -> Session {
+    /// Shows a server, over a new connection or the one of the page.
+    fn server(
+        &self,
+        server: &remote::Server,
+        link: Option<remote::Link>,
+        theme: theme::ThemeName,
+        fleet: &mut Fleet,
+    ) -> Session {
+        let (commands, command_rx) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
+        match link.and_then(|link| fleet.adopt(server, link)) {
+            Some(link) => source::start_remote(server.clone(), link, command_rx, update_tx),
+            None => fleet.open(server, command_rx, update_tx),
+        }
         if let Some(path) = &self.config {
             // Not being able to remember it is no reason to stop.
             let _ = config::remember(path, server);
+            // The rights may be others than before.
+            if fleet.servers() != config::page(path) {
+                let _ = config::save_page(path, fleet.servers());
+            }
         }
-        let (commands, command_rx) = mpsc::channel();
-        let (update_tx, updates) = mpsc::channel();
-        source::start_remote(server.clone(), link, command_rx, update_tx);
         let mut app = App::new(theme);
         app.watch_server(server.clone());
         app.servers = self.servers();
@@ -164,6 +180,31 @@ impl Start {
             app,
             commands,
             updates,
+        }
+    }
+
+    /// From a server back to this PC, or to the page with all servers.
+    fn leave(&self, app: &mut App, fleet: &Fleet, page: bool) -> Session {
+        let previous = app.server.take();
+        let mut session = self.this_pc(app.theme_name);
+        session.app.previous = previous.clone();
+        session.app.fleet = self.fleet(fleet);
+        if page {
+            session.app.back_to_page(previous);
+        }
+        session
+    }
+
+    fn fleet(&self, fleet: &Fleet) -> Vec<(remote::Server, fleet::State)> {
+        if self.demo { demo::fleet() } else { fleet.rows() }
+    }
+
+    fn save_page(&self, app: &mut App, fleet: &Fleet) {
+        app.fleet = self.fleet(fleet);
+        if let Some(path) = &self.config
+            && let Err(e) = config::save_page(path, fleet.servers())
+        {
+            app.failed(format!("Could not save the page: {e}"));
         }
     }
 
@@ -205,7 +246,13 @@ fn close() {
 }
 
 /// What happened to a connection in the making. True when it is no longer needed.
-fn follow(c: &mut remote::Connecting, session: &mut Session, start: &Start, changed: &mut bool) -> bool {
+fn follow(
+    c: &mut remote::Connecting,
+    session: &mut Session,
+    start: &Start,
+    fleet: &mut Fleet,
+    changed: &mut bool,
+) -> bool {
     let name = c.server.label();
     for event in c.events.try_iter() {
         *changed = true;
@@ -219,7 +266,11 @@ fn follow(c: &mut remote::Connecting, session: &mut Session, start: &Start, chan
     }
     match c.done.try_recv() {
         Err(_) => return false,
-        Ok(Ok(link)) => *session = start.server(&c.server, link, session.app.theme_name),
+        Ok(Ok(link)) => {
+            let from_page = session.app.on_page();
+            *session = start.server(&c.server, Some(link), session.app.theme_name, fleet);
+            session.app.from_page = from_page;
+        }
         Ok(Err(e)) => {
             let title = format!("Not connected to {name}");
             session.app.message(title, format!("{e:#}"));
@@ -236,6 +287,9 @@ fn run(
     server: Option<remote::Server>,
 ) -> Result<()> {
     let mut session = start.this_pc(theme);
+    let on_page = start.config.as_deref().filter(|_| !start.demo);
+    let mut fleet = Fleet::new(on_page.map(config::page).unwrap_or_default());
+    session.app.fleet = start.fleet(&fleet);
     let mut connecting = None;
     if let Some(server) = server {
         session.app.connecting(server.label());
@@ -244,20 +298,27 @@ fn run(
     let mut changed = true;
     loop {
         if let Some(c) = &mut connecting
-            && follow(c, &mut session, start, &mut changed)
+            && follow(c, &mut session, start, &mut fleet, &mut changed)
         {
             connecting = None;
         }
         if let Some(why) = session.app.ended.take() {
             // Back to this PC, with the server one key away.
-            let previous = session.app.server.take();
-            let name = previous.as_ref().map(remote::Server::label).unwrap_or_default();
-            session = start.this_pc(session.app.theme_name);
-            session.app.previous = previous;
-            let title = format!("Disconnected from {name}");
-            let text = format!("The connection was lost: {why}. Press c to connect again.");
+            let name = session.app.server.as_ref().map(remote::Server::label);
+            let page = session.app.from_page;
+            session = start.leave(&mut session.app, &fleet, page);
+            let title = format!("Disconnected from {}", name.unwrap_or_default());
+            let key = if page { "Enter" } else { "c" };
+            let text = format!("The connection was lost: {why}. Press {key} to connect again.");
             session.app.message(title, text);
             changed = true;
+        }
+        if session.app.on_servers() && !start.demo {
+            fleet.start();
+        }
+        if fleet.update() {
+            session.app.fleet = start.fleet(&fleet);
+            changed |= session.app.on_servers();
         }
         let Session {
             app,
@@ -300,17 +361,49 @@ fn run(
             match effect {
                 Effect::None => {}
                 Effect::Quit => return Ok(()),
+                Effect::Connect(Some(_)) if start.demo && app.on_servers() => {
+                    app.failed("This is only a demo".into());
+                }
+                Effect::Connect(Some(server)) if fleet.connected(&server) => {
+                    let from_page = app.on_page();
+                    session = start.server(&server, None, app.theme_name, &mut fleet);
+                    session.app.from_page = from_page;
+                    session.app.fleet = start.fleet(&fleet);
+                    break;
+                }
                 Effect::Connect(Some(server)) => {
                     app.connecting(server.label());
                     connecting = Some(remote::begin(server));
                 }
                 Effect::Connect(None) => {
                     if app.server.is_some() {
-                        let previous = app.server.take();
-                        session = start.this_pc(app.theme_name);
-                        session.app.previous = previous;
+                        let page = app.from_page;
+                        session = start.leave(app, &fleet, page);
                         // The rest of the keys were not meant for the new screen.
                         break;
+                    }
+                }
+                Effect::Servers => {
+                    session = start.leave(app, &fleet, true);
+                    break;
+                }
+                Effect::AddServer(server) => {
+                    let name = server.label();
+                    if start.demo {
+                        app.failed("This is only a demo".into());
+                    } else if fleet.add(server.clone()) {
+                        app.back_to_page(Some(server));
+                        start.save_page(app, &fleet);
+                    } else {
+                        app.failed(format!("{name} is on the page already"));
+                    }
+                }
+                Effect::RemoveServer(server) => {
+                    if start.demo {
+                        app.failed("This is only a demo".into());
+                    } else {
+                        fleet.remove(&server);
+                        start.save_page(app, &fleet);
                     }
                 }
                 Effect::ShowAlerts => app.show_alerts(watch::is_on()),
