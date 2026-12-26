@@ -8,6 +8,7 @@ mod files;
 mod format;
 mod gpu;
 mod kill;
+mod logs;
 mod remote;
 mod search;
 mod sort;

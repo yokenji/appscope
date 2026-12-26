@@ -6,11 +6,12 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::logs::{LogSource, LogTarget, LogUpdate, OpenLog};
 use crate::{AppId, DiskIo, Proto, Scope, Snapshot, Traffic};
 
 pub const SOCKET: &str = "/run/appscope/appscope.sock";
 /// Increase on every change to the messages or shared types.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// The line after which the helper on a server speaks this protocol.
 pub const READY: &str = "APPSCOPE-READY";
 const MAX_MESSAGE: u32 = 64 << 20;
@@ -38,6 +39,17 @@ pub enum Request {
     },
     /// The names of the users of a server.
     Users,
+    /// The names of the log files that these processes have open.
+    OpenLogs {
+        pids: Vec<u32>,
+    },
+    /// The logs of an app on a server.
+    FindLogs(LogTarget),
+    /// What is new in a log on a server; another `round` starts it again.
+    ReadLog {
+        source: LogSource,
+        round: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +66,9 @@ pub enum Response {
     Files(Vec<FileUse>),
     Error(String),
     Users(Vec<(u32, String)>),
+    OpenLogs(Vec<OpenLog>),
+    Logs(Vec<LogSource>),
+    Log(LogUpdate),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

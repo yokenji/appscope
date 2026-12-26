@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use appscope_common::logs::LogTarget;
 use appscope_common::protocol::{AppTotals, HistoryPoint};
 use appscope_common::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -12,6 +13,7 @@ use crate::ask::{Answer, Question};
 use crate::files::{Files, Row};
 use crate::gpu::{Gpu, GpuUse};
 use crate::kill::{self, Action, Choice, Target};
+use crate::logs::Logs;
 use crate::remote::{Rights, Server};
 use crate::search;
 use crate::sort::{Col, List, Sorting, Value};
@@ -28,6 +30,7 @@ const SETTLE: Duration = Duration::from_millis(600);
 const SETTLE_SPACE: Duration = Duration::from_millis(1500);
 const SPACE_FRESH: Duration = Duration::from_secs(300);
 const FORCE_AFTER: Duration = Duration::from_secs(3);
+const MAX_LOG_PIDS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -66,18 +69,20 @@ pub enum Tab {
     Network,
     Files,
     Space,
+    Logs,
 }
 
 impl Tab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Overview,
         Self::Processes,
         Self::Network,
         Self::Files,
         Self::Space,
+        Self::Logs,
     ];
     pub fn label(self) -> &'static str {
-        ["Overview", "Processes", "Network", "Files", "Space"][self as usize]
+        ["Overview", "Processes", "Network", "Files", "Space", "Logs"][self as usize]
     }
 }
 
@@ -249,6 +254,7 @@ pub struct App {
     /// Lines of the file tree as last drawn, for keys and clicks.
     pub file_rows: Vec<Row>,
     file_selected: Option<String>,
+    pub logs: Option<Logs>,
     /// Lines of the process tree as last drawn.
     pub proc_rows: Vec<ProcRow>,
     proc_selected: Option<ProcKey>,
@@ -363,6 +369,7 @@ impl App {
             files: None,
             file_rows: Vec::new(),
             file_selected: None,
+            logs: None,
             proc_rows: Vec::new(),
             proc_selected: None,
             proc_toggled: HashMap::new(),
@@ -454,6 +461,16 @@ impl App {
                 }
                 if let Some(files) = self.files.as_mut().filter(|_| !self.paused) {
                     files.add(Instant::now(), list);
+                }
+            }
+            Update::Logs(target, found) => {
+                if let Some(logs) = self.logs.as_mut().filter(|l| l.app == target.app) {
+                    logs.found(found, target.pids);
+                }
+            }
+            Update::Log(app, new) => {
+                if let Some(logs) = self.logs.as_mut().filter(|l| l.app == app) {
+                    logs.add(&new.0, new.1);
                 }
             }
             Update::Space(app, items) => {
@@ -861,13 +878,18 @@ impl App {
         if bar.fixed {
             let hidden = bar.rows.saturating_sub(bar.track.height as usize);
             self.scroll.insert(bar.list, to(hidden));
+        } else if bar.list == List::Logs {
+            self.pick_row(to(bar.rows.saturating_sub(bar.track.height as usize)));
         } else {
             self.pick_row(bar.first + to(bar.rows.saturating_sub(1)));
         }
     }
 
     fn pick_row(&mut self, i: usize) {
-        if self.on_files_tab() {
+        if let Some(logs) = self.logs_tab() {
+            logs.scroll(isize::MIN);
+            logs.scroll(i as isize);
+        } else if self.on_files_tab() {
             self.select_file(i);
         } else if self.on_processes_tab() {
             self.select_process(i);
@@ -890,7 +912,7 @@ impl App {
                 }
                 KeyCode::Char('c') => Effect::Quit,
                 KeyCode::Char('u') if self.searching => {
-                    self.set_search(String::new());
+                    self.search_for(String::new());
                     Effect::None
                 }
                 _ => Effect::None,
@@ -903,23 +925,23 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.searching = false;
-                    self.set_search(String::new());
+                    self.search_for(String::new());
                 }
                 KeyCode::Enter => {
                     self.searching = false;
-                    if !self.search.is_empty() {
+                    if !self.search.is_empty() && !self.on_logs_tab() {
                         self.selected_key = self.current();
                     }
                 }
                 KeyCode::Backspace => {
-                    let mut s = self.search.clone();
+                    let mut s = self.searched().to_owned();
                     s.pop();
-                    self.set_search(s);
+                    self.search_for(s);
                 }
                 KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => self.navigate(key.code),
                 KeyCode::Char(c) => {
-                    let s = format!("{}{c}", self.search);
-                    self.set_search(s);
+                    let s = format!("{}{c}", self.searched());
+                    self.search_for(s);
                 }
                 _ => {}
             }
@@ -938,6 +960,7 @@ impl App {
             KeyCode::Char('c') => self.ask_server(),
             KeyCode::Char('b') => self.focus_next(),
             KeyCode::Esc if self.focus.is_some() => self.focus = None,
+            KeyCode::Char('/') if self.on_logs_tab() => self.searching = true,
             KeyCode::Char('/') => {
                 self.focus = None;
                 self.detail = None;
@@ -947,7 +970,7 @@ impl App {
                 self.searching = true;
             }
             // Inside an app the numbers choose its tabs; Esc goes back to the views.
-            KeyCode::Char(c @ '1'..='5') if self.detail.is_some() => {
+            KeyCode::Char(c @ '1'..='6') if self.detail.is_some() => {
                 self.set_tab(Tab::ALL[c as usize - '1' as usize]);
             }
             KeyCode::Char(c @ '1'..='4') => {
@@ -958,13 +981,22 @@ impl App {
                 let next = (self.range as usize + 1) % Range::ALL.len();
                 self.set_range(Range::ALL[next]);
             }
-            KeyCode::Char(' ') => self.paused = !self.paused,
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                let paused = self.paused;
+                if let Some(logs) = self.logs_tab() {
+                    if paused { logs.hold() } else { logs.follow() }
+                }
+            }
             KeyCode::Char('k') | KeyCode::Delete => self.ask_kill(),
             KeyCode::Char('s') => self.ask_sort(),
             KeyCode::Char('S') => {
                 if let Some(list) = self.active_list() {
                     self.sorting.choose(list, self.sorting.of(list).0);
                 }
+            }
+            KeyCode::Esc | KeyCode::Backspace if self.logs_tab().is_some_and(|l| !l.search.is_empty()) => {
+                self.search_for(String::new());
             }
             KeyCode::Esc | KeyCode::Backspace => {
                 // One step back at a time: the page, the app, the search.
@@ -982,6 +1014,18 @@ impl App {
                     self.open_detail();
                 }
                 self.set_tab(Tab::Files);
+            }
+            KeyCode::Char('l') => {
+                if self.detail.is_none() {
+                    self.open_detail();
+                }
+                self.set_tab(Tab::Logs);
+            }
+            KeyCode::Right | KeyCode::Left if self.on_logs_tab() => {
+                let step = if key.code == KeyCode::Right { 1 } else { -1 };
+                if !self.logs_tab().is_some_and(|l| l.choose(step)) {
+                    self.say("This app has no other log".into(), false);
+                }
             }
             KeyCode::Right | KeyCode::Left | KeyCode::Enter if self.on_files_tab() => self.fold(key.code),
             KeyCode::Right | KeyCode::Left | KeyCode::Enter if self.on_processes_tab() => {
@@ -1013,6 +1057,35 @@ impl App {
             code => self.navigate(code),
         }
         Effect::None
+    }
+
+    pub fn on_logs_tab(&self) -> bool {
+        matches!(self.detail, Some((_, Tab::Logs)))
+    }
+
+    fn logs_tab(&mut self) -> Option<&mut Logs> {
+        if self.on_logs_tab() {
+            self.logs.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// The text of the search: in the log on screen, or for an app.
+    pub fn searched(&self) -> &str {
+        match &self.logs {
+            Some(logs) if self.on_logs_tab() => &logs.search,
+            _ => &self.search,
+        }
+    }
+
+    fn search_for(&mut self, text: String) {
+        if let Some(logs) = self.logs_tab() {
+            logs.search = text;
+            logs.follow();
+        } else {
+            self.set_search(text);
+        }
     }
 
     fn on_files_tab(&self) -> bool {
@@ -1113,7 +1186,15 @@ impl App {
             KeyCode::End => isize::MAX,
             _ => return,
         };
-        if let Some(list) = self.focus {
+        if let Some(logs) = self.logs_tab() {
+            let step = if step.unsigned_abs() == 10 {
+                // A page, with one line to keep the place.
+                step.signum() * logs.rows().room.saturating_sub(1).max(1) as isize
+            } else {
+                step
+            };
+            logs.scroll(step);
+        } else if let Some(list) = self.focus {
             self.scroll_by(list, step);
         } else if self.detail.is_some() || self.view == View::System {
             // Drawing limits it to the length of the list.
@@ -1459,6 +1540,9 @@ impl App {
             if tab == Tab::Space {
                 self.measure(&app);
             }
+            if tab == Tab::Logs && self.logs.as_ref().is_none_or(|l| l.app != app) {
+                self.logs = Some(Logs::new(app));
+            }
         }
     }
 
@@ -1618,6 +1702,20 @@ impl App {
         Some((app.clone(), since.elapsed()))
     }
 
+    fn log_target(&self, id: &AppId) -> LogTarget {
+        let live = self.live_app(id);
+        let processes = live.map(|a| a.processes.as_slice()).unwrap_or_default();
+        let mut pids: Vec<u32> = processes.iter().map(|p| p.pid).collect();
+        pids.sort_unstable();
+        pids.truncate(MAX_LOG_PIDS);
+        LogTarget {
+            app: id.clone(),
+            unit: live.and_then(|a| a.unit.clone()),
+            uid: processes.first().map_or(0, |p| p.uid),
+            pids,
+        }
+    }
+
     /// Commands to send since the last call.
     pub fn take_commands(&mut self) -> Vec<Command> {
         let mut wanted = Wanted {
@@ -1641,6 +1739,12 @@ impl App {
             .clone()
             .filter(|(_, time)| self.detail.is_some() || (files && *time >= SETTLE))
             .map(|(app, _)| app);
+        wanted.logs_of = self
+            .detail
+            .as_ref()
+            .filter(|(_, tab)| *tab == Tab::Logs)
+            .map(|(id, _)| self.log_target(id));
+        wanted.log = self.logs_tab().and_then(|l| l.reading());
         if let Some((app, _)) = settled.filter(|(_, time)| *time >= SETTLE_SPACE) {
             self.measure(&app);
         }

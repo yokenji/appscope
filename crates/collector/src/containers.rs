@@ -1,7 +1,7 @@
 //! Looks up container names, networks and open ports through Docker's local socket.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -31,15 +31,70 @@ const SOCKET: &str = "/run/docker.sock";
 
 /// `None` when Docker cannot be asked.
 pub fn look() -> Option<Found> {
-    let mut s = UnixStream::connect(SOCKET).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
-    // HTTP/1.0 keeps the answer free of chunked encoding.
-    s.write_all(b"GET /containers/json HTTP/1.0\r\nHost: localhost\r\n\r\n")
-        .ok()?;
     let mut answer = String::new();
-    s.take(16 << 20).read_to_string(&mut answer).ok()?;
+    ask("/containers/json")
+        .ok()?
+        .take(16 << 20)
+        .read_to_string(&mut answer)
+        .ok()?;
     parse(&answer)
+}
+
+fn ask(path: &str) -> io::Result<UnixStream> {
+    let mut s = UnixStream::connect(SOCKET)?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+    // HTTP/1.0 keeps the answer free of chunked encoding.
+    write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    Ok(s)
+}
+
+/// Follows the log of a container, from its last lines on. Also tells whether
+/// the container has a terminal, because then the log comes in another form.
+pub fn logs(id: &str, last: usize) -> io::Result<(bool, BufReader<UnixStream>)> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(io::Error::other("the container has an unknown name"));
+    }
+    let why = |e: io::Error| match e.kind() {
+        io::ErrorKind::PermissionDenied => io::Error::other("you are not allowed to ask Docker"),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            io::Error::other("Docker is not running")
+        }
+        _ => e,
+    };
+    let mut about = open(ask(&format!("/containers/{id}/json")).map_err(why)?)?;
+    let mut text = String::new();
+    about.by_ref().take(16 << 20).read_to_string(&mut text)?;
+    let about: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let path = format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail={last}");
+    let stream = open(ask(&path).map_err(why)?)?;
+    // A quiet container can take any time for its next line.
+    stream.get_ref().set_read_timeout(None)?;
+    Ok((about["Config"]["Tty"].as_bool() == Some(true), stream))
+}
+
+/// Skips the head of an answer, or returns what Docker has against it.
+fn open(stream: UnixStream) -> io::Result<BufReader<UnixStream>> {
+    let mut input = BufReader::new(stream);
+    let mut line = String::new();
+    input.by_ref().take(8192).read_line(&mut line)?;
+    let good = line.split_whitespace().nth(1) == Some("200");
+    while line.trim_end() != "" {
+        line.clear();
+        input.by_ref().take(8192).read_line(&mut line)?;
+    }
+    if good {
+        return Ok(input);
+    }
+    let mut body = String::new();
+    input.take(8192).read_to_string(&mut body)?;
+    let said: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let said = said["message"].as_str().unwrap_or("Docker does not give it");
+    Err(io::Error::other(said.to_owned()))
 }
 
 fn parse(answer: &str) -> Option<Found> {

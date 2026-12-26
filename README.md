@@ -114,16 +114,17 @@ apps. Very short TCP connections can be missed. The server needs an Intel or AMD
 | `/` | Search by name, command, user, PID or port (`:443`) |
 | `↑` `↓` | Pick an app: every page and the boxes at the top then show that app |
 | `Esc` | One step back: close the page, back to the whole PC, clear the search |
-| `Enter` | Open the app: overview, processes, network, files, disk space |
+| `Enter` | Open the app: overview, processes, network, files, disk space, logs |
 | `o` | Open ports of the whole PC, and who can reach them |
 | `f` | Files the app opens, reads and writes, as a tree |
+| `l` | Logs of the app, see below |
 | `→` `←` | Open or close: processes of an app, branches of the process and file trees |
 | `b` | Scroll the next box that has a scrollbar, with `↑` `↓`; `Esc` goes back to the list |
 | `k` | Stop an app or process; always asks first |
 | `s` `S` | Choose the column to sort by, for every table on screen; reverse the order |
 | `t` | Live, today, 7 days, 30 days |
 | `1`-`4` | On the main screen: Apps, Network, Disk, System |
-| `1`-`5` `Tab` | Inside an app: choose a tab |
+| `1`-`6` `Tab` | Inside an app: choose a tab |
 | `c` | Connect to a server |
 | `T` | Choose a theme: Modern dark, Colorful, Minimal |
 | `q` | On a server: disconnect, back to this PC. On this PC: quit |
@@ -131,6 +132,24 @@ apps. Very short TCP connections can be missed. The server needs an Intel or AMD
 
 The mouse works too: click rows, tabs and column titles, scroll, and pull the scrollbars.
 A list that does not fit gets a scrollbar at its right side.
+
+## Logs
+
+Press `l` on an app to see its last 1,000 messages and follow new ones, on your PC and on a
+server. AppScope finds the log by itself:
+
+- **Service:** the Linux journal, and the log files it has open, such as `access.log` of nginx
+- **Docker container:** the log that Docker keeps
+- **Other apps:** the log files they have open, and the Linux journal
+
+In the log, `↑` stops at the lines you are reading and `End` goes back to the newest. `/` shows
+only the lines with your words, and `←` `→` goes to the other logs of the app. Errors are red
+with an `E`, warnings amber with a `W`. AppScope guesses this from the text, so it can miss some.
+
+- Some apps have no log. What a program writes only to a terminal cannot be read afterwards.
+- You only see what your user may read. On your PC that takes the groups `adm` and `docker`;
+  on a server, connect with sudo.
+- Logs can contain private data. AppScope shows them and saves nothing.
 
 ## Good to know about the numbers
 
@@ -165,7 +184,7 @@ AppScope has two parts:
 Without the service, AppScope still works, but without traffic per app, file list and history.
 
 The service saves the totals per app and port in `/var/lib/appscope/history.db`: per minute for
-48 hours and per hour for 35 days. Commands, addresses and file names are shown but not saved.
+48 hours and per hour for 35 days. Commands, addresses, file names and logs are shown but not saved.
 
 AppScope sends nothing to the internet, except over SSH to a server you choose. The servers you
 used (address, port, path of the key, sudo or not) and your theme are saved in

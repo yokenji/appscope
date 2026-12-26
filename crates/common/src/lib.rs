@@ -1,5 +1,6 @@
 //! Types shared by the collector, the root service and the terminal UI.
 
+pub mod logs;
 pub mod protocol;
 
 use std::net::IpAddr;

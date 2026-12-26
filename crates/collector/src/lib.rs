@@ -4,6 +4,7 @@ pub mod containers;
 pub mod identity;
 pub mod kernel;
 pub mod links;
+pub mod logs;
 pub mod ports;
 pub mod process;
 pub mod records;

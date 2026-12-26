@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use appscope_collector::logs;
 use appscope_common::AppId;
 use appscope_common::protocol::{self, FileUse, Request, Response};
 
@@ -144,9 +145,15 @@ fn serve(shared: &Shared, mut stream: UnixStream) -> io::Result<()> {
 fn answer(shared: &Shared, request: Request) -> Response {
     let history = || shared.history.lock().expect("a thread panicked");
     let result = match request {
-        Request::Hello { .. } | Request::Snapshot | Request::Users => {
+        Request::Hello { .. }
+        | Request::Snapshot
+        | Request::Users
+        | Request::FindLogs(_)
+        | Request::ReadLog { .. } => {
             return Response::Error("unexpected request".into());
         }
+        // Only the names: the user reads the files with their own rights.
+        Request::OpenLogs { pids } => return Response::OpenLogs(logs::open_logs(&pids)),
         Request::History { since } => history().totals(unix_time(), since).map(Response::History),
         Request::AppHistory { app, since, points } => history()
             .app(unix_time(), &app, since.max(0), points)

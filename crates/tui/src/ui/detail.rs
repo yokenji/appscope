@@ -526,6 +526,7 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
         }
         (Tab::Files, Some(_)) => files(f, app, &id, body),
         (Tab::Space, _) => space_table(f, app, &id, body, true),
+        (Tab::Logs, _) => super::logs::page(f, app, &id, body),
         (_, None) => put(
             f,
             body,

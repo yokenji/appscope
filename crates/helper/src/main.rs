@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, process, thread};
 
+use appscope_collector::logs;
 use appscope_collector::sampler::Sampler;
 use appscope_collector::sockets::Sockets;
 use appscope_common::Snapshot;
@@ -21,6 +22,8 @@ use crate::udp::{Counters, Udp};
 const ALONE: Duration = Duration::from_secs(60);
 const AT_MOST_EVERY: Duration = Duration::from_millis(500);
 const MAX_REQUEST: u32 = 64 << 10;
+/// Nobody looks at the log any more.
+const LOG_IDLE: Duration = Duration::from_secs(5);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -76,9 +79,14 @@ fn serve(udp: bool) -> io::Result<()> {
         udp: udp.then(Udp::attach),
     };
     let mut last: Option<(Instant, Snapshot)> = None;
+    let mut log = logs::Reader::default();
+    let mut log_asked = Instant::now();
     loop {
         let request: Request = protocol::read(&mut input, Some(MAX_REQUEST))?;
         ASKED.store(start.elapsed().as_secs(), Ordering::Relaxed);
+        if log_asked.elapsed() > LOG_IDLE {
+            log.stop();
+        }
         let answer = match request {
             Request::Hello { .. } => Response::Hello {
                 version: protocol::VERSION,
@@ -92,6 +100,14 @@ fn serve(udp: bool) -> io::Result<()> {
                 Response::Snapshot(Box::new(snapshot.1))
             }
             Request::Users => Response::Users(appscope_collector::users()),
+            Request::FindLogs(target) => {
+                let open = logs::open_logs(&target.pids);
+                Response::Logs(logs::find(&target, open))
+            }
+            Request::ReadLog { source, round } => {
+                log_asked = Instant::now();
+                Response::Log(log.read(&source, round))
+            }
             _ => Response::Error("not available for a server".into()),
         };
         protocol::write(&mut output, &answer)?;

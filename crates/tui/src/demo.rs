@@ -1,5 +1,6 @@
 //! Made-up data for tests and `appscope --demo`.
 
+use appscope_common::logs::{Level, LogLine, LogSource, LogState, LogUpdate};
 use appscope_common::protocol::{AppTotals, FileOps, FileUse, HistoryPoint, PortTotals};
 use appscope_common::*;
 
@@ -237,6 +238,41 @@ pub fn space() -> Vec<Item> {
         one("Cache", "/home/alice/.cache/google-chrome", 2 << 30, true),
         one("Package", "google-chrome-stable", 459 << 20, false),
     ]
+}
+
+pub fn log_sources() -> Vec<LogSource> {
+    vec![
+        LogSource::File("/home/alice/shop/logs/shop.log".into()),
+        LogSource::File("/home/alice/shop/logs/access.log".into()),
+        LogSource::Processes(vec![1]),
+    ]
+}
+
+/// Messages up to `now`, in microseconds since 1970.
+pub fn log(now: i64) -> LogUpdate {
+    let texts = [
+        (Level::Normal, "server started, listening on 127.0.0.1:8080"),
+        (Level::Normal, "connected to the database shop"),
+        (Level::Normal, "GET /products 200 in 12 ms"),
+        (
+            Level::Warning,
+            "the answer of the payment service took 4.2 seconds",
+        ),
+        (Level::Normal, "GET /basket 200 in 8 ms"),
+        (Level::Error, "cannot save the order: the disk is full"),
+        (Level::Normal, "GET /products 200 in 11 ms"),
+    ];
+    let line = |i: usize| LogLine {
+        time: Some(now - (60 - i as i64) * 2_300_000),
+        level: texts[i % 7].0,
+        text: texts[i % 7].1.into(),
+    };
+    LogUpdate {
+        fresh: true,
+        lines: (0..60).map(line).collect(),
+        state: LogState::Live,
+        ..Default::default()
+    }
 }
 
 pub fn files(step: u64) -> Vec<FileUse> {

@@ -2,6 +2,7 @@
 
 mod detail;
 mod lists;
+mod logs;
 mod popup;
 mod system;
 mod widgets;
@@ -404,10 +405,14 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     let line = if app.searching {
         Line::from(vec![
             Span::styled(" / ", t.strong()),
-            Span::raw(app.search.clone()),
+            Span::raw(app.searched().to_owned()),
             Span::styled("▏", Style::new().fg(t.accent)),
             Span::styled(
-                "  name, command, user, PID or :port   Enter done   Esc clear",
+                if app.on_logs_tab() {
+                    "  words in the log   Enter done   Esc clear"
+                } else {
+                    "  name, command, user, PID or :port   Enter done   Esc clear"
+                },
                 t.dimmed(),
             ),
         ])
@@ -429,10 +434,21 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("s", "sort"),
                 ("?", "help"),
             ]
+        } else if app.on_logs_tab() {
+            &[
+                ("Esc", "back"),
+                ("1-6 Tab", "choose tab"),
+                ("↑↓", "scroll"),
+                ("End", "newest"),
+                ("← →", "other log"),
+                ("/", "search"),
+                ("Space", "pause"),
+                ("?", "help"),
+            ]
         } else if on_tree {
             &[
                 ("Esc", "back"),
-                ("1-5 Tab", "choose tab"),
+                ("1-6 Tab", "choose tab"),
                 ("↑↓", "select"),
                 ("→ ←", "open or close"),
                 ("k", "stop"),
@@ -443,7 +459,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         } else if app.detail.is_some() {
             &[
                 ("Esc", "back"),
-                ("1-5 Tab", "choose tab"),
+                ("1-6 Tab", "choose tab"),
                 ("↑↓", "select"),
                 ("b", "scroll boxes"),
                 ("k", "stop"),
@@ -457,6 +473,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("/", "search"),
                 ("Enter", "details"),
                 ("f", "files"),
+                ("l", "logs"),
                 ("→", "expand"),
                 ("o", "open ports"),
                 ("b", "scroll boxes"),
@@ -478,6 +495,12 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             "f" => area.width >= 120 && !server,
             "k" | "t" => !server,
             "T" => area.width >= 100,
+            "l" => area.width >= 120,
+            "End" => area.width >= 100,
+            "← →" => app
+                .logs
+                .as_ref()
+                .is_some_and(|l| l.sources.as_ref().is_some_and(|s| s.len() > 1)),
             _ => true,
         }) {
             spans.push(Span::styled(*key, t.strong()));
@@ -495,6 +518,8 @@ mod tests {
     use ratatui::crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+
+    use appscope_common::logs::{LogState, LogUpdate};
 
     use super::*;
     use crate::app::Effect;
@@ -568,10 +593,96 @@ mod tests {
             let id = a.detail.clone().unwrap().0;
             a.update(Update::History(id.clone(), step, points));
             a.update(Update::Files(id, Ok(demo::files(3))));
+            if tab == Tab::Logs {
+                show_log(&mut a, demo::log(DEMO_TIME));
+            }
             assert_eq!(a.detail.as_ref().unwrap().1, tab);
             insta::assert_snapshot!(format!("tab-{}", tab.label()), render(&mut a, 120, 36));
             press(&mut a, "\t");
         }
+    }
+
+    const DEMO_TIME: i64 = 1_700_000_000_000_000;
+
+    /// Gives the Logs tab what the background work would find.
+    fn show_log(a: &mut App, update: LogUpdate) {
+        let wanted = |a: &mut App| {
+            a.take_commands().into_iter().find_map(|c| match c {
+                crate::source::Command::Want(w) => Some(w),
+                _ => None,
+            })
+        };
+        let target = wanted(a).unwrap().logs_of.unwrap();
+        let app = target.app.clone();
+        a.logs.as_mut().unwrap().zone = jiff::tz::TimeZone::UTC;
+        a.update(Update::Logs(target, demo::log_sources()));
+        let reading = wanted(a).unwrap().log.unwrap();
+        a.update(Update::Log(app, Box::new((reading, update))));
+    }
+
+    #[test]
+    fn log_follows_searches_and_goes_to_the_other_log() {
+        let mut a = app(ThemeName::ModernDark);
+        press(&mut a, "/chrome\nl");
+        assert!(render(&mut a, 120, 30).contains("Looking for logs"));
+        show_log(&mut a, demo::log(DEMO_TIME));
+        let end = render(&mut a, 120, 30);
+        assert!(end.contains("Live  60 lines") && end.contains("(1 of 3)") && end.contains('⡇'));
+        a.key(KeyEvent::from(KeyCode::Up));
+        assert!(render(&mut a, 120, 30).contains("Stopped here"));
+        a.key(KeyEvent::from(KeyCode::End));
+        assert_eq!(render(&mut a, 120, 30), end);
+        // Pause stays at the same lines, and going on shows the newest.
+        press(&mut a, " ");
+        let mut more = demo::log(DEMO_TIME);
+        more.fresh = false;
+        let app = a.logs.as_ref().unwrap().app.clone();
+        let reading = a.logs.as_ref().unwrap().reading().unwrap();
+        a.update(Update::Log(app, Box::new((reading, more))));
+        let paused = render(&mut a, 120, 30);
+        assert!(paused.contains("Paused  120 lines"));
+        let text = |s: &str| s.lines().nth(26).unwrap().replace(['⡇', '⣿'], "");
+        assert_eq!(text(&paused), text(&end));
+        press(&mut a, " ");
+        assert!(render(&mut a, 120, 30).contains("Live  120 lines"));
+
+        press(&mut a, "/disk full");
+        let found = render(&mut a, 120, 30);
+        assert!(found.contains("16 of 120 lines with") && !found.contains("GET /basket"));
+        insta::assert_snapshot!("logs-search", found);
+        // Esc first clears the search, and then closes the page.
+        press(&mut a, "\n\u{1b}");
+        assert!(render(&mut a, 120, 30).contains("GET /basket"));
+        assert_eq!(a.search, "chrome");
+
+        press(&mut a, "→");
+        let other = render(&mut a, 120, 30);
+        assert!(other.contains("access.log (2 of 3)") && other.contains("Reading"));
+        press(&mut a, "\u{1b}");
+        assert!(a.detail.is_none());
+    }
+
+    #[test]
+    fn log_folds_long_lines_and_explains_an_empty_one() {
+        let mut a = app(ThemeName::Minimal);
+        press(&mut a, "/chrome\nl");
+        let mut update = demo::log(DEMO_TIME);
+        update.lines.truncate(8);
+        update.lines[6].text = "a long message ".repeat(20);
+        show_log(&mut a, update);
+        insta::assert_snapshot!("logs-long-minimal", render(&mut a, 80, 24));
+        a.logs = None;
+        press(&mut a, "l");
+        show_log(
+            &mut a,
+            LogUpdate {
+                fresh: true,
+                state: LogState::Ended("you are not allowed to read this file".into()),
+                ..Default::default()
+            },
+        );
+        let text = render(&mut a, 100, 24);
+        assert!(text.contains("Cannot show this log: you are not allowed to read this file."));
     }
 
     #[test]
@@ -588,7 +699,7 @@ mod tests {
             ] {
                 let mut a = app(theme);
                 for keys in [
-                    "", "→", "2", "3", "4", "1\n", "\t", "\t", "\t", "\t", "\t", "?", "\u{1b}", "T",
+                    "", "→", "2", "3", "4", "1\n", "\t", "\t", "\t", "\t", "\t", "\t", "?", "\u{1b}", "T",
                     "\u{1b}", "k",
                 ] {
                     press(&mut a, keys);
@@ -622,7 +733,7 @@ mod tests {
     fn numbers_choose_tabs_inside_an_app() {
         let mut a = app(ThemeName::ModernDark);
         press(&mut a, "\n");
-        for (key, tab) in ["1", "2", "3", "4", "5"].into_iter().zip(Tab::ALL) {
+        for (key, tab) in ["1", "2", "3", "4", "5", "6"].into_iter().zip(Tab::ALL) {
             press(&mut a, key);
             assert_eq!(a.detail.as_ref().unwrap().1, tab);
         }

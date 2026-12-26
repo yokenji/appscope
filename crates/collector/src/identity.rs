@@ -164,6 +164,19 @@ pub fn unit(cgroup: &str, kind: AppKind) -> Option<StopUnit> {
     }
 }
 
+/// The unit under which the journal keeps the messages of a desktop app. Not
+/// for a terminal, whose unit holds every program that runs in it.
+pub fn desktop_unit(cgroup: &str) -> Option<String> {
+    let Unit::Desktop(id) = classify(cgroup) else {
+        return None;
+    };
+    if TERMINALS.contains(&id.as_str()) || id.starts_with("ghostty-surface") {
+        return None;
+    }
+    let unit = |p: &&str| p.ends_with(".scope") || p.ends_with(".service");
+    cgroup.rsplit('/').find(unit).map(str::to_owned)
+}
+
 #[derive(Debug, PartialEq)]
 enum Unit<'a> {
     Container(&'a str),

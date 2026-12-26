@@ -21,6 +21,8 @@ pub enum List {
     Links,
     Disks,
     FileSystems,
+    /// Always in the order of time.
+    Logs,
 }
 
 impl List {
@@ -37,6 +39,7 @@ impl List {
             Self::Interfaces | Self::Links => "Interfaces",
             Self::Disks => "Disks",
             Self::FileSystems => "Disk space",
+            Self::Logs => "Logs",
         }
     }
 
@@ -54,6 +57,7 @@ impl List {
             Self::Space => Col::Size,
             Self::Disks => Col::Busy,
             Self::FileSystems => Col::Used,
+            Self::Logs => Col::Started,
         }
     }
 }

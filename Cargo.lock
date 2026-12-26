@@ -105,6 +105,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "toml",
+ "unicode-width",
  "zeroize",
 ]
 

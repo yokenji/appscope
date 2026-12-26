@@ -11,11 +11,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use appscope_collector::logs;
 use appscope_collector::sampler::Sampler;
+use appscope_common::logs::{LogSource, LogTarget, LogUpdate};
 use appscope_common::protocol::{self, AppTotals, FileUse, HistoryPoint, Request, Response};
 use appscope_common::{App, AppId, Snapshot};
 
 use crate::gpu::{Gpu, GpuReader};
+use crate::logs::Reading;
 use crate::remote::{self, Server};
 use crate::space::{self, Item};
 use crate::{demo, kill};
@@ -27,6 +30,8 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(5);
 /// How long to try to reach a server again before giving up.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 const HISTORY_POINTS: u32 = 240;
+/// An app can open another log file at any time.
+const FIND_LOGS_EVERY: Duration = Duration::from_secs(5);
 
 /// What the screen needs besides the snapshot.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,6 +41,9 @@ pub struct Wanted {
     pub since: Option<i64>,
     pub history_of: Option<AppId>,
     pub files_of: Option<AppId>,
+    /// The app whose logs are on screen, and the one that is chosen.
+    pub logs_of: Option<LogTarget>,
+    pub log: Option<Reading>,
 }
 
 pub enum Command {
@@ -53,11 +61,34 @@ pub enum Update {
     Range(i64, Vec<AppTotals>),
     History(AppId, i64, Vec<HistoryPoint>),
     Files(AppId, Result<Vec<FileUse>, String>),
+    /// The logs of an app, and its processes at that time.
+    Logs(LogTarget, Vec<LogSource>),
+    Log(AppId, Box<(Reading, LogUpdate)>),
     Space(AppId, Vec<Item>),
     Killed(kill::Action, Result<(), String>),
     Users(Vec<(u32, String)>),
     /// The connection to the server is over, and why.
     Ended(String),
+}
+
+/// Decides when to look for logs again.
+#[derive(Default)]
+struct LogsFound(Option<(AppId, Instant)>);
+
+impl LogsFound {
+    /// The app to look for, if it is time.
+    fn due<'a>(&mut self, wanted: &'a Wanted) -> Option<&'a LogTarget> {
+        let Some(target) = &wanted.logs_of else {
+            self.0 = None;
+            return None;
+        };
+        let fresh = |(app, at): &(AppId, Instant)| *app == target.app && at.elapsed() < FIND_LOGS_EVERY;
+        if self.0.as_ref().is_some_and(fresh) {
+            return None;
+        }
+        self.0 = Some((target.app.clone(), Instant::now()));
+        Some(target)
+    }
 }
 
 /// The service, or the helper on a server.
@@ -113,17 +144,16 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
     let mut wanted = Wanted::default();
     let mut history_at: Option<Instant> = None;
     let mut measuring: Arc<AtomicBool> = Arc::default();
+    let mut logs_found = LogsFound::default();
+    let mut log = logs::Reader::default();
     let mut next = Instant::now();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Command::Want(w)) => {
                 if w != wanted {
                     // Watching other files is no reason to ask for the history again.
-                    let files_of = w.files_of.clone();
-                    if w != (Wanted {
-                        files_of,
-                        ..wanted.clone()
-                    }) {
+                    let history = |w: &Wanted| (w.today, w.since, w.history_of.clone());
+                    if history(&w) != history(&wanted) {
                         history_at = None;
                     }
                     wanted = w;
@@ -179,6 +209,22 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
         } else {
             let sampler = local.get_or_insert_with(|| Sampler::new(desktop_dirs()));
             updates.send(Update::Snapshot(Box::new(sampler.sample(None).0)))?;
+        }
+        // The service only knows the names of the log files; we read them.
+        if let Some(target) = logs_found.due(&wanted) {
+            let pids = target.pids.clone();
+            let open = match client.as_mut().map(|c| c.ask(&Request::OpenLogs { pids })) {
+                Some(Ok(Response::OpenLogs(open))) => open,
+                _ => logs::open_logs(&target.pids),
+            };
+            updates.send(Update::Logs(target.clone(), logs::find(target, open)))?;
+        }
+        match (&wanted.logs_of, &wanted.log) {
+            (Some(target), Some(reading)) => {
+                let new = log.read(&reading.source, reading.round);
+                updates.send(Update::Log(target.app.clone(), Box::new((reading.clone(), new))))?;
+            }
+            _ => log.stop(),
         }
         if gpu_at.is_none_or(|t| t.elapsed() >= GPU_EVERY) {
             gpu_at = Some(Instant::now());
@@ -251,11 +297,20 @@ fn run_remote(
     let mut greeted = false;
     let mut lost = Instant::now();
     let mut retry = Instant::now();
+    let mut wanted = Wanted::default();
+    let mut logs_found = LogsFound::default();
     let mut next = Instant::now();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            // A server only offers live data.
-            Ok(Command::Want(_) | Command::Measure(_)) => continue,
+            // A server only offers live data, and logs.
+            Ok(Command::Want(w)) => {
+                if w.log != wanted.log || w.logs_of.is_some() != wanted.logs_of.is_some() {
+                    next = Instant::now();
+                }
+                wanted = w;
+                continue;
+            }
+            Ok(Command::Measure(_)) => continue,
             Ok(Command::Kill(action)) => {
                 let no = "not possible on a server".to_owned();
                 updates.send(Update::Killed(action, Err(no)))?;
@@ -265,7 +320,7 @@ fn run_remote(
             Err(RecvTimeoutError::Timeout) => next = Instant::now() + EVERY,
         }
         if let Some(l) = &mut link {
-            match poll_remote(l, &mut greeted) {
+            match poll_remote(l, &mut greeted, &wanted, &mut logs_found) {
                 Ok(list) => {
                     for update in list {
                         updates.send(update)?;
@@ -298,7 +353,12 @@ fn run_remote(
     }
 }
 
-fn poll_remote(link: &mut remote::Link, greeted: &mut bool) -> Result<Vec<Update>> {
+fn poll_remote(
+    link: &mut remote::Link,
+    greeted: &mut bool,
+    wanted: &Wanted,
+    logs_found: &mut LogsFound,
+) -> Result<Vec<Update>> {
     let mut client = Client {
         input: &mut link.input,
         output: &mut link.output,
@@ -316,7 +376,25 @@ fn poll_remote(link: &mut remote::Link, greeted: &mut bool) -> Result<Vec<Update
     if let Response::Snapshot(s) = client.ask(&Request::Snapshot)? {
         out.push(Update::Snapshot(s));
     }
+    if let Some(target) = logs_found.due(wanted)
+        && let Response::Logs(found) = client.ask(&Request::FindLogs(target.clone()))?
+    {
+        out.push(Update::Logs(target.clone(), found));
+    }
+    if let (Some(target), Some(reading)) = (&wanted.logs_of, &wanted.log) {
+        let ask = Request::ReadLog {
+            source: reading.source.clone(),
+            round: reading.round,
+        };
+        if let Response::Log(new) = client.ask(&ask)? {
+            out.push(Update::Log(target.app.clone(), Box::new((reading.clone(), new))));
+        }
+    }
     Ok(out)
+}
+
+fn unix_micros() -> i64 {
+    jiff::Timestamp::now().as_microsecond()
 }
 
 fn desktop_dirs() -> Vec<PathBuf> {
@@ -339,6 +417,7 @@ pub fn start_demo(commands: Receiver<Command>, updates: Sender<Update>) {
     thread::spawn(move || {
         let mut step = 0;
         let mut watching = None;
+        let mut read = None;
         loop {
             match commands.recv_timeout(Duration::from_millis(500)) {
                 Ok(Command::Want(w)) => {
@@ -349,6 +428,17 @@ pub fn start_demo(commands: Receiver<Command>, updates: Sender<Update>) {
                     if let Some(app) = w.history_of {
                         let (step, points) = demo::history();
                         let _ = updates.send(Update::History(app, step, points));
+                    }
+                    if let Some(target) = w.logs_of {
+                        let app = target.app.clone();
+                        let _ = updates.send(Update::Logs(target, demo::log_sources()));
+                        if let Some(reading) = w.log.filter(|r| read.as_ref() != Some(r)) {
+                            read = Some(reading.clone());
+                            let _ =
+                                updates.send(Update::Log(app, Box::new((reading, demo::log(unix_micros())))));
+                        }
+                    } else {
+                        read = None;
                     }
                     watching = w.files_of.clone();
                     if let Some(app) = w.files_of {
