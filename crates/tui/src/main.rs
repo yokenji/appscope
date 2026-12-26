@@ -45,7 +45,7 @@ Usage: appscope [--ssh SERVER [--port N] [--key FILE] [--sudo [--udp]]] [--demo]
   --port N        its SSH port, when that is not in your SSH config
   --key FILE      the SSH key to use, when that is not in your SSH config
   --sudo          see the apps of all users there, with sudo on the server
-  --udp           also count UDP there, with a small program in its kernel
+  --udp           also count UDP and follow files there, with small programs in its kernel
   --demo          show made-up data
   --socket PATH   use a service at another place
   --alerts        no screen, only notifications; the key a turns this on

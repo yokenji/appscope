@@ -38,7 +38,7 @@ const SCRIPT: &str = concat!(
     r#"clean() { [ -z "$d" ] || { rm -f "$d/$h"; rmdir "$d"; } 2>/dev/null; }; "#,
     r#"trap clean EXIT; trap "exit 1" HUP INT TERM PIPE; umask 077; "#,
     r#"[ "$(uname -s)" = Linux ] || { echo "APPSCOPE-ERROR this server does not run Linux"; exit 1; }; "#,
-    r#"echo "APPSCOPE-SEND $(uname -m)"; read -r size root udp || exit 1; "#,
+    r#"echo "APPSCOPE-SEND $(uname -m)"; read -r size root kernel || exit 1; "#,
     r#"for b in "$XDG_RUNTIME_DIR" /dev/shm /tmp /var/tmp "$HOME"; do "#,
     r#"[ -n "$b" ] && [ -d "$b" ] && [ -w "$b" ] || continue; "#,
     r#"n=$(mktemp -d "$b/appscope.XXXXXX" 2>/dev/null) || continue; "#,
@@ -47,12 +47,12 @@ const SCRIPT: &str = concat!(
     r#"[ "$(wc -c < "$d/$h")" -eq "$size" ] || "#,
     r#"{ echo "APPSCOPE-ERROR the temporary helper did not arrive completely; is the disk full?"; exit 1; }; "#,
     r#"chmod 700 "$d/$h"; "$d/$h" --check 2>/dev/null || continue; "#,
-    r#"[ "$root" = user ] || [ "$(id -u)" -eq 0 ] && exec "$d/$h" --serve "$d" $udp; "#,
+    r#"[ "$root" = user ] || [ "$(id -u)" -eq 0 ] && exec "$d/$h" --serve "$d" $kernel; "#,
     r#"command -v sudo >/dev/null || { echo "APPSCOPE-ERROR this server has no sudo"; exit 1; }; "#,
     // Without anyone to ask, a wrong attempt must not be counted against the user.
     r#"[ "$root" = sudo ] || sudo -n true 2>/dev/null || { echo APPSCOPE-PASSWORD; exit 1; }; "#,
     // Not with exec: when sudo refuses, our file must still be removed.
-    r#"sudo -S -p APPSCOPE-PASSWORD "$d/$h" --serve "$d" $udp 2>&1; exit; "#,
+    r#"sudo -S -p APPSCOPE-PASSWORD "$d/$h" --serve "$d" $kernel 2>&1; exit; "#,
     r#"done; echo "APPSCOPE-ERROR this server does not allow a temporary program to start"; exit 1"#,
 );
 
@@ -71,7 +71,8 @@ pub struct Server {
 pub struct Rights {
     /// Run as root, to see the apps of every user.
     pub sudo: bool,
-    /// Count UDP too, with a small program in the kernel. Only possible as root.
+    /// Count UDP and follow files too, with small programs in the kernel. Only
+    /// possible as root.
     pub udp: bool,
 }
 
@@ -364,8 +365,8 @@ fn start(
         (true, Some(_)) => "sudo",
         (true, None) => "sudo-without-asking",
     };
-    let udp = if server.rights.udp { "udp" } else { "" };
-    writeln!(output, "{} {root} {udp}", helper.len())?;
+    let kernel = if server.rights.udp { "kernel" } else { "" };
+    writeln!(output, "{} {root} {kernel}", helper.len())?;
     output.write_all(&helper)?;
     output.flush()?;
     let mut asked = false;

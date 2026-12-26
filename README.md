@@ -90,15 +90,16 @@ You can also start with it:
 ```sh
 appscope --ssh user@server          # your own apps on the server
 appscope --ssh user@server --sudo   # the apps of all users
-appscope --ssh user@server --sudo --udp   # and their UDP traffic
+appscope --ssh user@server --sudo --udp   # and their UDP traffic and files
 ```
 
 - **sudo:** without it, Linux only shows traffic, ports and disk use of your own apps. The
   rest shows `?`. In the connect window, `Tab` turns sudo on. With sudo, the helper
   below runs as root on the server.
-- **UDP:** normally only TCP is counted on a server. Press `Tab` once more to count UDP too, such
-  as DNS and HTTP/3. This needs sudo and Linux 5.5 or newer with BTF. A small program then
-  counts in the kernel of the server while you watch, and Linux removes it when you leave.
+- **UDP and files:** press `Tab` once more to also count UDP, such as DNS and HTTP/3, and to see
+  which files an app uses (`f`). This needs sudo and Linux 5.5 or newer with BTF. Small programs
+  then count in the kernel of the server while you watch, and Linux removes them when you leave.
+  Files are only followed for the app you look at, at most the 500 busiest.
 - **Login:** AppScope uses the `ssh` on your PC, version 8.4 or newer, with your own keys and
   settings. Questions, such as a password, appear in a window. Passwords are not saved.
 - **On the server:** a small helper program runs while you watch. It deletes its own file when
@@ -132,7 +133,7 @@ and busiest app. A `!` marks what is above 90%.
 The numbers are renewed every 5 seconds, and only while AppScope is open. For notifications, see
 [Alerts about your servers](#alerts-about-your-servers).
 
-On a server there is no history, file list, disk space per app or GPU. Very short TCP
+On a server there is no history, disk space per app or GPU. Very short TCP
 connections can be missed. The server needs an Intel or AMD processor.
 
 ## Keys
@@ -236,7 +237,9 @@ Choose `Also watch my servers` in the same window. It watches the servers on pag
 - **Work waits** shows how long programs had to wait for the CPU, memory or disk. A high number
   means that this part slows the PC down.
 - **Files** counts from the moment you select the app. Files read from memory count too, so it
-  can be more than the real disk traffic. Some kinds of file use are not visible.
+  can be more than the real disk traffic. For services and containers,
+  programs that run very short are included. When Linux copies the data by itself, as newer
+  versions of `cp` and `cat` ask it to, you see the file but not how much was read or written.
 - **Space** finds folders by their name, so it can be wrong. Check before you delete anything.
 - **GPU:** only Intel and NVIDIA. NVIDIA chips are not woken up to be measured, and may report
   only some processes.

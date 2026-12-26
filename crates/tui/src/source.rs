@@ -244,12 +244,7 @@ fn poll<R: Read, W: Write>(
         out.send(Update::Snapshot(s))?;
     }
     if let Some(app) = &wanted.files_of {
-        let files = match c.ask(&Request::Files { app: app.clone() })? {
-            Response::Files(f) => Ok(f),
-            Response::Error(e) => Err(e),
-            _ => bail!("unexpected answer"),
-        };
-        out.send(Update::Files(app.clone(), files))?;
+        out.send(ask_files(c, app)?)?;
     }
     if history_at.is_none_or(|t| t.elapsed() >= HISTORY_EVERY) {
         *history_at = Some(Instant::now());
@@ -274,6 +269,15 @@ fn poll<R: Read, W: Write>(
         }
     }
     Ok(())
+}
+
+fn ask_files<R: Read, W: Write>(c: &mut Client<R, W>, app: &AppId) -> Result<Update> {
+    let files = match c.ask(&Request::Files { app: app.clone() })? {
+        Response::Files(f) => Ok(f),
+        Response::Error(e) => Err(e),
+        _ => bail!("unexpected answer"),
+    };
+    Ok(Update::Files(app.clone(), files))
 }
 
 /// Watches a server through a connection that was just made.
@@ -331,9 +335,12 @@ fn follow_remote(
     let mut next = Instant::now();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            // A server only offers live data, and logs.
+            // A server only offers live data, files and logs.
             Ok(Command::Want(w)) => {
-                if w.log != wanted.log || w.logs_of.is_some() != wanted.logs_of.is_some() {
+                if w.log != wanted.log
+                    || w.logs_of.is_some() != wanted.logs_of.is_some()
+                    || w.files_of != wanted.files_of
+                {
                     next = Instant::now();
                 }
                 wanted = w;
@@ -436,6 +443,9 @@ fn poll_remote(
     }
     if let Response::Snapshot(s) = client.ask(&Request::Snapshot)? {
         out.push(Update::Snapshot(s));
+    }
+    if let Some(app) = &wanted.files_of {
+        out.push(ask_files(&mut client, app)?);
     }
     if job.is_some()
         && let Response::Managed(Some(result)) = client.ask(&Request::Managed)?

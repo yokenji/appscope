@@ -870,8 +870,10 @@ fn connections(f: &mut Frame, app: &mut App, a: &Live, area: Rect) {
 /// What to say when there is no tree to show.
 fn no_files(app: &App, id: &AppId) -> Option<String> {
     match &app.files {
-        _ if app.server.is_some() => Some("Not available for a server yet".into()),
-        _ if app.no_service.is_some() => Some("Watching files needs the AppScope service".into()),
+        _ if !app.follows_files() => Some("To follow files: press c, then Tab until it says files".into()),
+        _ if app.server.is_none() && app.no_service.is_some() => {
+            Some("Watching files needs the AppScope service".into())
+        }
         Some(f) if f.app == *id => match &f.error {
             Some(e) => Some(format!("Cannot watch files: {e}")),
             None if f.is_empty() => Some("Watching… no file touched yet".into()),

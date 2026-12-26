@@ -578,7 +578,8 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             "b" => boxes,
             "o" => app.view == View::Network,
             "→" => app.view == View::Apps,
-            "f" | "t" => !server,
+            "f" => app.follows_files(),
+            "t" => !server,
             "← →" => app
                 .logs
                 .as_ref()
@@ -621,9 +622,9 @@ mod tests {
     use super::*;
     use crate::alerts::{Alert, Rule, Told};
     use crate::app::Effect;
-    use crate::remote::Server;
+    use crate::remote::{Rights, Server};
     use crate::sort::{Col, List};
-    use crate::source::Update;
+    use crate::source::{Command, Update};
     use crate::theme::ThemeName;
     use crate::{demo, gpu};
 
@@ -1294,6 +1295,28 @@ mod tests {
         assert!(render(&mut a, 120, 30).contains("only services and containers"));
         press(&mut a, "t");
         assert_eq!(a.range, Range::Live);
+        a.detail = Some((other.clone(), Tab::Files));
+        let wants_files = |a: &mut App| {
+            let commands = a.take_commands();
+            commands
+                .into_iter()
+                .any(|c| matches!(c, Command::Want(w) if w.files_of.is_some()))
+        };
+        // Following files is a choice there, just like UDP.
+        assert!(render(&mut a, 120, 30).contains("To follow files: press c, then Tab until it says files"));
+        assert!(!wants_files(&mut a));
+        a.server.as_mut().unwrap().rights = Rights {
+            sudo: true,
+            udp: true,
+        };
+        assert!(render(&mut a, 120, 30).contains("Watching… no file touched yet"));
+        assert!(wants_files(&mut a));
+        a.update(Update::Files(other.clone(), Err("its Linux is too old".into())));
+        assert!(render(&mut a, 80, 24).contains("Cannot watch files: its Linux is too old"));
+        a.update(Update::Files(other.clone(), Ok(crate::demo::files(1))));
+        a.update(Update::Files(other.clone(), Ok(crate::demo::files(2))));
+        insta::assert_snapshot!("server-files", render(&mut a, 100, 24));
+        a.server.as_mut().unwrap().rights = Rights::default();
         a.detail = Some((other, Tab::Network));
         let network = render(&mut a, 200, 50);
         assert!(network.contains("connect with sudo"));
@@ -1489,7 +1512,7 @@ mod tests {
         press(&mut a, "cq@new↓\n↓↓↓ x");
         assert_eq!(rights(&mut a), Some((true, false)));
         press(&mut a, "cq@new↓\n↓↓↓  ");
-        assert!(render(&mut a, 80, 24).contains("SUDO and UDP: apps of all users   Space turns off"));
+        assert!(render(&mut a, 80, 24).contains("SUDO, UDP and files: all users   Space turns off"));
         assert_eq!(rights(&mut a), Some((true, true)));
         // Esc first clears the search and then closes.
         press(&mut a, "cxyz\u{1b}");

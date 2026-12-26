@@ -2104,6 +2104,11 @@ impl App {
         Some((app.clone(), since.elapsed()))
     }
 
+    /// On a server that is a choice, because it runs something in the kernel.
+    pub fn follows_files(&self) -> bool {
+        self.server.as_ref().is_none_or(|s| s.rights.udp)
+    }
+
     fn log_target(&self, id: &AppId) -> LogTarget {
         let live = self.live_app(id);
         let processes = live.map(|a| a.processes.as_slice()).unwrap_or_default();
@@ -2136,10 +2141,10 @@ impl App {
             .map(|(app, _)| app);
         let settled = self.settled();
         // On every tab of the page, so that the totals keep counting.
-        let files = self.detail.is_some() || self.side_files;
+        let files = self.follows_files() && (self.detail.is_some() || self.side_files);
         wanted.files_of = settled
             .clone()
-            .filter(|(_, time)| self.detail.is_some() || (files && *time >= SETTLE))
+            .filter(|(_, time)| files && (self.detail.is_some() || *time >= SETTLE))
             .map(|(app, _)| app);
         wanted.logs_of = self
             .detail

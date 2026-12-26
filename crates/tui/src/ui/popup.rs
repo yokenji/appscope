@@ -50,7 +50,7 @@ fn connect_room(screen: Rect) -> usize {
     sort_room(screen).saturating_sub(4).max(1)
 }
 
-const UDP_NOTE: &str = "UDP counting runs a small program in the server's kernel while you watch";
+const UDP_NOTE: &str = "UDP and files need a small program in the server's kernel";
 
 /// What the helper may do on the server, and the key that changes it.
 fn rights_line(t: &Theme, rights: Rights, root: bool, key: &str) -> Line<'static> {
@@ -60,10 +60,10 @@ fn rights_line(t: &Theme, rights: Rights, root: bool, key: &str) -> Line<'static
             ": you only see your own apps",
             " turns sudo on",
         ),
-        (true, false) if root => ("[x] as ROOT", ": apps of all users, TCP only", " adds UDP"),
-        (true, false) => ("[x] with SUDO", ": apps of all users, TCP only", " adds UDP"),
-        (true, true) if root => ("[x] as ROOT with UDP", ": apps of all users", " turns UDP off"),
-        (true, true) => ("[x] with SUDO and UDP", ": apps of all users", " turns off"),
+        (true, false) if root => ("[x] as ROOT", ": apps of all users", " adds UDP and files"),
+        (true, false) => ("[x] with SUDO", ": apps of all users", " adds UDP and files"),
+        (true, true) if root => ("[x] as ROOT, UDP and files", ": all users", " turns them off"),
+        (true, true) => ("[x] with SUDO, UDP and files", ": all users", " turns off"),
     };
     let color = if rights.sudo || root { t.accent } else { t.warn };
     let mut line = Line::from(vec![

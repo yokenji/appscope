@@ -8,12 +8,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Error, Result, ensure};
+use appscope_collector::files::Tracing;
 use appscope_collector::kernel::KernelCounters;
 use appscope_collector::links::Links;
 use appscope_collector::sampler::Sampler;
-use appscope_common::Proto;
-use appscope_common::protocol::FileOps;
+use appscope_common::protocol::{FileOps, FileUse};
+use appscope_common::{App, Proto, Snapshot};
 use appscope_daemon::files::FileTrace;
 use appscope_daemon::kernel::Kernel;
 
@@ -188,49 +189,59 @@ fn short_lived_write(kernel: &Kernel) -> Result<bool> {
 fn traced_files() -> Result<bool> {
     let me = std::process::id();
     let snapshot = Sampler::new(Vec::new()).sample(None).0;
+    let mine = |a: &&App| a.processes.iter().any(|p| p.pid == me);
     let app = snapshot
         .apps
         .iter()
-        .find(|a| a.processes.iter().any(|p| p.pid == me));
-    let start = Instant::now();
-    let mut trace = FileTrace::attach()?;
-    let loading = start.elapsed();
+        .find(mine)
+        .context("this program is not listed")?;
+    let other = snapshot.apps.iter().find(|a| !mine(a)).context("no other app")?;
+    let mut trace = Tracing::<FileTrace>::default();
     let mut ok = true;
     // The second round is what happens when the user picks another app.
     for (round, size) in [("", 3_000_000), (" after switching", 1_000_000)] {
         let start = Instant::now();
-        trace.forget();
-        ok &= trace.read().is_empty();
-        trace.watch(app)?;
-        let switching = start.elapsed();
-        let ops = traced_write(&trace, size)?;
+        ok &= read(&mut trace, app, &snapshot)?.is_empty();
+        let ready = start.elapsed();
+        let ops = traced_write(&mut trace, app, &snapshot, size)?;
         let bytes = [("written", ops.io.written), ("read", ops.io.read)];
         ok &= report(&format!("File tracing{round}"), size as u64, &bytes);
         // Once to write and once to read.
         ok &= report(&format!("File opens{round}"), 2, &[("opened", ops.opens)]);
-        println!("     loading took {loading:.0?}, switching {switching:.1?}");
+        println!("     getting ready took {ready:.1?}");
+        // Nothing of ours may be counted for another app.
+        let ops = traced_write(&mut trace, other, &snapshot, 1000)?;
+        ok &= report("Files of another app", 0, &[("written", ops.io.written)]);
     }
-    // Nothing may be followed any more.
-    trace.forget();
-    let ops = traced_write(&trace, 1000)?;
-    ok &= report("File tracing at rest", 0, &[("written", ops.io.written)]);
     // Again, to prove that detaching and attaching works.
     drop(trace);
-    ok &= FileTrace::attach().is_ok();
+    ok &= read(&mut Tracing::default(), app, &snapshot).is_ok();
     Ok(ok)
 }
 
-/// Writes and reads a file, and returns what was counted for it.
-fn traced_write(trace: &FileTrace, size: usize) -> Result<FileOps> {
+fn read(trace: &mut Tracing<FileTrace>, app: &App, snapshot: &Snapshot) -> Result<Vec<FileUse>> {
+    trace.read(&app.id, snapshot, usize::MAX).map_err(Error::msg)
+}
+
+/// Writes and reads a file while `app` is followed, and returns what was
+/// counted for that file.
+fn traced_write(
+    trace: &mut Tracing<FileTrace>,
+    app: &App,
+    snapshot: &Snapshot,
+    size: usize,
+) -> Result<FileOps> {
     let me = std::process::id();
     let dir = PathBuf::from(format!("/var/tmp/appscope-probe-{me}"));
     let path = dir.join("traced file.bin");
+    read(trace, app, snapshot)?;
     fs::create_dir(&dir)?;
     let io = fs::write(&path, vec![1; size]).and_then(|()| fs::read(&path));
     fs::remove_dir_all(&dir)?;
     io?;
     let path = path.display().to_string();
-    let used = trace.read().into_iter().find(|f| f.path == path && f.pid == me);
+    let files = read(trace, app, snapshot)?;
+    let used = files.into_iter().find(|f| f.path == path);
     Ok(used.map(|f| f.ops).unwrap_or_default())
 }
 

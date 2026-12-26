@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use appscope_collector::files::Tracing;
 use appscope_collector::kernel::KernelCounters;
 use appscope_collector::sampler::{Sampler, Usage};
-use appscope_common::protocol::{self, FileUse, Response};
-use appscope_common::{AppId, Snapshot};
+use appscope_common::Snapshot;
+use appscope_common::protocol::{self, Response};
 use appscope_daemon::files::FileTrace;
 use appscope_daemon::history::History;
 use appscope_daemon::kernel::Kernel;
@@ -19,8 +20,7 @@ const BUSY: Duration = Duration::from_secs(1);
 /// Nobody is watching: sample just often enough for the history.
 const QUIET: Duration = Duration::from_secs(10);
 const WATCHED_FOR: Duration = Duration::from_secs(4);
-/// Loading the file hooks is expensive, keeping them for a while is not.
-const UNLOAD_AFTER: Duration = Duration::from_secs(120);
+const MAX_FILES: usize = 2000;
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 struct Args {
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
         let started = Instant::now();
         let (snapshot, usage) = sampler.sample(kernel.as_ref().map(|k| k as &dyn KernelCounters));
         merge(&mut pending, usage);
-        files.update(&shared, &snapshot, kernel.is_some());
+        follow_files(&mut files, &shared, &snapshot, kernel.is_some());
         let body = protocol::encode(&Response::Snapshot(Box::new(snapshot)))?;
         let stop = {
             let mut state = shared.state();
@@ -151,62 +151,22 @@ fn merge(into: &mut Usage, from: Usage) {
     }
 }
 
-/// The file hooks stay loaded while the user goes from app to app.
-#[derive(Default)]
-struct Tracing {
-    trace: Option<FileTrace>,
-    app: Option<AppId>,
-    unused_since: Option<Instant>,
-}
-
-impl Tracing {
-    fn update(&mut self, shared: &Shared, snapshot: &Snapshot, kernel: bool) {
-        let wanted = {
-            let mut state = shared.state();
-            state.files_wanted.take_if(|(_, at)| at.elapsed() > WATCHED_FOR);
-            state.files_wanted.as_ref().map(|(app, _)| app.clone())
-        };
-        let Some(app) = wanted else {
-            self.rest();
-            shared.state().files = None;
-            return;
-        };
-        let result = self.read(&app, snapshot, kernel).map_err(|e| {
-            // Start over next time.
-            self.trace = None;
-            format!("{e:#}")
-        });
-        shared.state().files = Some((app, result));
-    }
-
-    fn read(&mut self, app: &AppId, snapshot: &Snapshot, kernel: bool) -> Result<Vec<FileUse>> {
-        if !kernel {
-            bail!("file tracing needs the kernel hooks");
-        }
-        self.unused_since = None;
-        if self.trace.is_none() {
-            self.trace = Some(FileTrace::attach()?);
-        }
-        let trace = self.trace.as_mut().expect("set above");
-        if self.app.as_ref() != Some(app) {
-            trace.forget();
-            self.app = Some(app.clone());
-        }
-        trace.watch(snapshot.apps.iter().find(|a| a.id == *app))?;
-        Ok(trace.read())
-    }
-
-    /// Follows nothing, and later takes the hooks out of the kernel.
-    fn rest(&mut self) {
-        let Some(trace) = &mut self.trace else {
-            return;
-        };
-        if self.app.take().is_some() {
-            trace.forget();
-        }
-        if self.unused_since.get_or_insert_with(Instant::now).elapsed() >= UNLOAD_AFTER {
-            self.trace = None;
-            self.unused_since = None;
-        }
-    }
+/// Follows the files of the app that someone looks at.
+fn follow_files(files: &mut Tracing<FileTrace>, shared: &Shared, snapshot: &Snapshot, kernel: bool) {
+    let wanted = {
+        let mut state = shared.state();
+        state.files_wanted.take_if(|(_, at)| at.elapsed() > WATCHED_FOR);
+        state.files_wanted.as_ref().map(|(app, _)| app.clone())
+    };
+    let Some(app) = wanted else {
+        files.rest();
+        shared.state().files = None;
+        return;
+    };
+    let result = if kernel {
+        files.read(&app, snapshot, MAX_FILES)
+    } else {
+        Err("file tracing needs the kernel hooks".into())
+    };
+    shared.state().files = Some((app, result));
 }

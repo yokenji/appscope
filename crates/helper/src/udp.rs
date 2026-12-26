@@ -12,11 +12,8 @@ use appscope_common::{Proto, UdpCount};
 use aya::maps::{Array, HashMap, MapData};
 use aya::programs::{FEntry, FExit};
 use aya::{Btf, Ebpf, EbpfLoader, include_bytes_aligned};
-use rustix::process::{Resource, Rlimit, setrlimit};
 
-const TYPES: &str = "/sys/kernel/btf/vmlinux";
-
-type Error = Box<dyn std::error::Error>;
+use crate::bpf::{self, Error};
 
 pub struct Udp {
     flows: RefCell<HashMap<MapData, [u8; KEY], [u8; FLOW]>>,
@@ -28,44 +25,11 @@ pub struct Udp {
 impl Udp {
     /// The error is meant for the user.
     pub fn attach() -> Result<Self, String> {
-        if !rustix::process::geteuid().is_root() {
-            return Err("that needs sudo".into());
-        }
-        if !Path::new(TYPES).exists() {
-            return Err("its Linux is too old, or made without BTF".into());
-        }
-        Self::load().map_err(|e| {
-            let system = rustix::system::uname();
-            let release = system.release().to_string_lossy();
-            // Some distributions add new things to an old version, so try first.
-            if version(&release).is_some_and(|v| v < (5, 5)) {
-                return format!("that needs Linux 5.5 or newer, and it has {release}");
-            }
-            let mut text = e.to_string();
-            let mut cause = e.source();
-            while let Some(c) = cause {
-                text = format!("{text}: {c}");
-                cause = c.source();
-            }
-            // The kernel may add pages of explanation.
-            let line = text.lines().next().unwrap_or_default();
-            format!(
-                "Linux refused it ({})",
-                line.chars().take(200).collect::<String>()
-            )
-        })
+        bpf::explain(Self::load)
     }
 
     fn load() -> Result<Self, Error> {
-        // Before Linux 5.11 the tables count as locked memory. When this fails,
-        // making the tables fails too, and that is reported.
-        let _ = setrlimit(
-            Resource::Memlock,
-            Rlimit {
-                current: None,
-                maximum: None,
-            },
-        );
+        bpf::allow_tables();
         let types = Btf::from_sys_fs()?;
         let mut programs = EbpfLoader::new()
             .btf(Some(&types))
@@ -111,12 +75,6 @@ impl Udp {
         flows.remove(&key).ok()?;
         records::parse_flow(&last)
     }
-}
-
-/// `5.15.0-208-generic` is version 5.15.
-fn version(release: &str) -> Option<(u32, u32)> {
-    let mut parts = release.split(|c: char| !c.is_ascii_digit());
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// TCP from the totals that Linux keeps, and UDP from our own counting.
@@ -175,13 +133,6 @@ mod tests {
     use std::net::UdpSocket;
 
     use super::*;
-
-    #[test]
-    fn reads_the_version_of_linux() {
-        assert_eq!(version("5.15.0-208-generic"), Some((5, 15)));
-        assert_eq!(version("6.1-rc3"), Some((6, 1)));
-        assert_eq!(version("unknown"), None);
-    }
 
     /// Run it as root: `cargo test -p appscope-helper --no-run`, and then the
     /// program that this names with `--ignored`.

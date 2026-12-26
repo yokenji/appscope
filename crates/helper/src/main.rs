@@ -2,6 +2,8 @@
 //! removed as soon as it has started, and it opens no port. It changes nothing,
 //! except for a service or container that its user chose to stop or restart.
 
+mod bpf;
+mod files;
 mod udp;
 
 use std::io::{self, BufReader, Write};
@@ -11,12 +13,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fs, process, thread};
 
+use appscope_collector::files::Tracing;
 use appscope_collector::sampler::Sampler;
 use appscope_collector::sockets::Sockets;
 use appscope_collector::{logs, manage};
 use appscope_common::Snapshot;
 use appscope_common::protocol::{self, READY, Request, Response};
 
+use crate::files::FileHooks;
 use crate::udp::{Counters, Udp};
 
 /// The screen asks every second. Without questions the connection is dead, even
@@ -24,8 +28,10 @@ use crate::udp::{Counters, Udp};
 const ALONE: Duration = Duration::from_secs(60);
 const AT_MOST_EVERY: Duration = Duration::from_millis(500);
 const MAX_REQUEST: u32 = 64 << 10;
-/// Nobody looks at the log any more.
-const LOG_IDLE: Duration = Duration::from_secs(5);
+/// Nobody looks at the log or the files any more.
+const IDLE: Duration = Duration::from_secs(5);
+/// Less than on a PC, because they are sent every second.
+const MAX_FILES: usize = 500;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,7 +43,7 @@ fn main() {
             remove(&PathBuf::from(dir));
             let mut job = None;
             // An error means that the other side left.
-            let _ = serve(options.contains(&"udp"), &mut job);
+            let _ = serve(options.contains(&"kernel"), &mut job);
             // What was started must not stay half done.
             if let Some(job) = job {
                 let _ = job.join();
@@ -62,7 +68,9 @@ fn remove(dir: &std::path::Path) {
 
 type Job = JoinHandle<Result<(), String>>;
 
-fn serve(udp: bool, job: &mut Option<Job>) -> io::Result<()> {
+/// `in_kernel` is whether it may run programs in the kernel, to count what Linux
+/// does not: UDP and files.
+fn serve(in_kernel: bool, job: &mut Option<Job>) -> io::Result<()> {
     static ASKED: AtomicU64 = AtomicU64::new(0);
     let start = Instant::now();
     thread::spawn(move || {
@@ -85,16 +93,21 @@ fn serve(udp: bool, job: &mut Option<Job>) -> io::Result<()> {
     ]);
     let counters = Counters {
         tcp: Sockets::default(),
-        udp: udp.then(Udp::attach),
+        udp: in_kernel.then(Udp::attach),
     };
     let mut last: Option<(Instant, Snapshot)> = None;
     let mut log = logs::Reader::default();
     let mut log_asked = Instant::now();
+    let mut files = Tracing::<FileHooks>::default();
+    let mut files_asked = Instant::now();
     loop {
         let request: Request = protocol::read(&mut input, Some(MAX_REQUEST))?;
         ASKED.store(start.elapsed().as_secs(), Ordering::Relaxed);
-        if log_asked.elapsed() > LOG_IDLE {
+        if log_asked.elapsed() > IDLE {
             log.stop();
+        }
+        if files_asked.elapsed() > IDLE {
+            files.rest();
         }
         let answer = match request {
             Request::Hello { .. } => Response::Hello {
@@ -111,6 +124,16 @@ fn serve(udp: bool, job: &mut Option<Job>) -> io::Result<()> {
             Request::Users => {
                 let me = rustix::process::geteuid().as_raw();
                 Response::Users(appscope_collector::users(), me)
+            }
+            Request::Files { .. } if !in_kernel => Response::Error("that was not chosen".into()),
+            Request::Files { app } => {
+                files_asked = Instant::now();
+                let now = last.as_ref().map(|(_, s)| s);
+                match now.map(|s| files.read(&app, s, MAX_FILES)) {
+                    Some(Ok(list)) => Response::Files(list),
+                    Some(Err(why)) => Response::Error(why),
+                    None => Response::Files(Vec::new()),
+                }
             }
             Request::FindLogs(target) => {
                 let open = logs::open_logs(&target.pids);
