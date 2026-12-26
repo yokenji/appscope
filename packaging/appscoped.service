@@ -1,0 +1,35 @@
+[Unit]
+Description=AppScope collector: usage per application
+Documentation=file:/usr/local/share/doc/appscope/README.md
+
+[Service]
+ExecStart=/usr/local/bin/appscoped --uid @UID@
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=appscope
+StateDirectory=appscope
+StateDirectoryMode=0700
+
+# Only what reading counters needs; notably no kill, network or file writing rights.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

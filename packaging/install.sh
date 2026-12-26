@@ -1,0 +1,44 @@
+#!/bin/sh
+# Installs AppScope and starts its service. Run it with sudo from your own
+# account, after `cargo build --release`. Safe to run again to update.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin="$root/target/release"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run this with sudo: sudo $0" >&2
+    exit 1
+fi
+uid=${SUDO_UID:-}
+case $uid in
+'' | 0 | *[!0-9]*)
+    echo "Use sudo from your own account, so the service knows who may use it." >&2
+    exit 1
+    ;;
+esac
+for f in appscope appscoped; do
+    if [ ! -x "$bin/$f" ]; then
+        echo "$bin/$f is missing. First run, without sudo: cargo build --release" >&2
+        exit 1
+    fi
+done
+
+install -m 0755 "$bin/appscope" /usr/local/bin/appscope
+install -m 0755 "$bin/appscoped" /usr/local/bin/appscoped
+install -D -m 0644 "$root/README.md" /usr/local/share/doc/appscope/README.md
+unit=$(mktemp)
+trap 'rm -f "$unit"' EXIT
+sed "s/@UID@/$uid/" "$root/packaging/appscoped.service" >"$unit"
+install -m 0644 "$unit" /etc/systemd/system/appscoped.service
+
+systemctl daemon-reload
+systemctl enable --quiet appscoped.service
+systemctl restart appscoped.service
+sleep 2
+if ! systemctl is-active --quiet appscoped.service; then
+    echo "The service did not start. Its messages:" >&2
+    journalctl -u appscoped.service -n 20 --no-pager >&2
+    exit 1
+fi
+echo "Installed. Start it with: appscope"

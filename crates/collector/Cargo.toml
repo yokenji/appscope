@@ -1,0 +1,13 @@
+[package]
+name = "appscope-collector"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+appscope-common.workspace = true
+
+rustix = { version = "1", features = ["fs"] }
+serde_json = "1"
+
+[dev-dependencies]
+anyhow.workspace = true

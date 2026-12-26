@@ -1,0 +1,17 @@
+[package]
+name = "appscope-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+appscope-collector.workspace = true
+appscope-common.workspace = true
+anyhow.workspace = true
+libbpf-rs = "0.28"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1", features = ["net"] }
+signal-hook = "0.3"
+
+[build-dependencies]
+anyhow.workspace = true
+libbpf-cargo = "0.28"

@@ -1,0 +1,1373 @@
+//! The state of the screen and what every key does. Knows nothing of drawing.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use appscope_common::protocol::{AppTotals, HistoryPoint};
+use appscope_common::*;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+
+use crate::files::{Files, Row};
+use crate::gpu::{Gpu, GpuUse};
+use crate::kill::{self, Action, Choice, Target};
+use crate::search;
+use crate::sort::{Col, List, Sorting, Value};
+use crate::source::{Command, Update, Wanted};
+use crate::space::Item;
+use crate::theme::{Theme, ThemeName};
+use crate::tree::{self, ProcKey, ProcRow, Tree};
+use crate::ui::scope_name;
+
+const KEEP_SAMPLES: usize = 600;
+const TOAST: Duration = Duration::from_secs(5);
+const SETTLE: Duration = Duration::from_millis(600);
+/// Measuring folders is work for the disk, so it waits a little longer.
+const SETTLE_SPACE: Duration = Duration::from_millis(1500);
+const SPACE_FRESH: Duration = Duration::from_secs(300);
+const FORCE_AFTER: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Apps,
+    Network,
+    Disk,
+    System,
+}
+
+impl View {
+    pub const ALL: [Self; 4] = [Self::Apps, Self::Network, Self::Disk, Self::System];
+    pub fn label(self) -> &'static str {
+        ["Apps", "Network", "Disk", "System"][self as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    Live,
+    Today,
+    Week,
+    Month,
+}
+
+impl Range {
+    pub const ALL: [Self; 4] = [Self::Live, Self::Today, Self::Week, Self::Month];
+    pub fn label(self) -> &'static str {
+        ["Live", "Today", "7 days", "30 days"][self as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Overview,
+    Processes,
+    Network,
+    Files,
+    Space,
+}
+
+impl Tab {
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Processes,
+        Self::Network,
+        Self::Files,
+        Self::Space,
+    ];
+    pub fn label(self) -> &'static str {
+        ["Overview", "Processes", "Network", "Files", "Space"][self as usize]
+    }
+}
+
+pub enum Popup {
+    Help,
+    Themes {
+        before: ThemeName,
+    },
+    Sort {
+        choices: Vec<(List, Col)>,
+        selected: usize,
+    },
+    Kill {
+        title: String,
+        warning: Option<&'static str>,
+        choices: Vec<Choice>,
+        selected: usize,
+    },
+}
+
+/// Something on screen that can be clicked.
+#[derive(Debug, Clone, Copy)]
+pub enum Hit {
+    View(View),
+    Range(Range),
+    Tab(Tab),
+    Sort(List, Col),
+    Row(usize),
+}
+
+/// The scrollbar of a table that does not fit, set while drawing.
+#[derive(Debug, Clone, Copy)]
+pub struct Bar {
+    pub list: List,
+    pub table: Rect,
+    pub track: Rect,
+    pub rows: usize,
+    /// The number of its first line in the selection of the page.
+    pub first: usize,
+    /// It has no selected line, so it scrolls by itself.
+    pub fixed: bool,
+}
+
+pub enum Effect {
+    None,
+    Quit,
+    /// Needs the terminal for a password first.
+    Sudo(Action),
+}
+
+/// One line in a list: an app, or one of its processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub app: AppId,
+    pub pid: Option<u32>,
+    pub port: Option<(Proto, u16, Option<Scope>, bool)>,
+}
+
+/// An app in the list: running now, or known from the history.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub id: AppId,
+    pub live: Option<usize>,
+    /// Percent now, or seconds over the chosen range.
+    pub cpu: f64,
+    pub memory: u64,
+    pub net: Traffic,
+    pub disk: DiskIo,
+    pub top_port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortRow {
+    pub app: AppId,
+    pub proto: Proto,
+    pub port: u16,
+    pub scope: Option<Scope>,
+    pub listening: bool,
+    pub traffic: Traffic,
+    pub reach: Option<Reach>,
+    pub published: Option<u16>,
+}
+
+#[derive(Default)]
+pub struct Series {
+    pub cpu: VecDeque<f64>,
+    pub memory: VecDeque<f64>,
+    pub down: VecDeque<f64>,
+    pub up: VecDeque<f64>,
+    pub read: VecDeque<f64>,
+    pub written: VecDeque<f64>,
+}
+
+impl Series {
+    fn push(&mut self, cpu: f64, memory: f64, net: Traffic, disk: DiskIo) {
+        for (list, value) in [
+            (&mut self.cpu, cpu),
+            (&mut self.memory, memory),
+            (&mut self.down, net.received as f64),
+            (&mut self.up, net.sent as f64),
+            (&mut self.read, disk.read as f64),
+            (&mut self.written, disk.written as f64),
+        ] {
+            if list.len() == KEEP_SAMPLES {
+                list.pop_front();
+            }
+            list.push_back(value);
+        }
+    }
+}
+
+pub struct App {
+    pub snapshot: Snapshot,
+    pub system: Series,
+    pub series: HashMap<AppId, Series>,
+    pub gpus: Vec<Gpu>,
+    pub today: HashMap<AppId, AppTotals>,
+    pub totals: Vec<AppTotals>,
+    totals_since: Option<i64>,
+    pub history: Option<(AppId, i64, Vec<HistoryPoint>)>,
+    pub files: Option<Files>,
+    /// Lines of the file tree as last drawn, for keys and clicks.
+    pub file_rows: Vec<Row>,
+    file_selected: Option<String>,
+    /// Lines of the process tree as last drawn.
+    pub proc_rows: Vec<ProcRow>,
+    proc_selected: Option<ProcKey>,
+    /// Processes whose children the user showed or hid.
+    proc_toggled: HashMap<ProcKey, bool>,
+    /// The tree is visible next to the list; set while drawing.
+    pub side_files: bool,
+    side_app: Option<(AppId, Instant)>,
+    pub space: HashMap<AppId, (Instant, Vec<Item>)>,
+    measuring: Option<AppId>,
+    pub no_service: Option<String>,
+
+    pub theme_name: ThemeName,
+    pub theme: Theme,
+    pub view: View,
+    pub range: Range,
+    pub sorting: Sorting,
+    /// The tables on screen and their columns, set while drawing.
+    pub tables: Vec<(List, Vec<Col>)>,
+    pub search: String,
+    pub searching: bool,
+    pub paused: bool,
+    pub expanded: HashSet<AppId>,
+    pub selected: usize,
+    /// The app everything on screen is about; `None` is the whole PC.
+    pub selected_key: Option<Key>,
+    /// The highlighted line; none when the app has no line in this view.
+    pub row: Option<usize>,
+    /// The Network view shows open ports instead of traffic.
+    pub open_ports: bool,
+    pub offset: usize,
+    pub detail: Option<(AppId, Tab)>,
+    pub detail_selected: usize,
+    pub detail_offset: usize,
+    pub port_offset: usize,
+    /// How far the tables without a selected line are scrolled.
+    pub scroll: HashMap<List, usize>,
+    scroll_of: Option<AppId>,
+    pub bars: Vec<Bar>,
+    /// The box that the arrow keys scroll, instead of moving the selection.
+    pub focus: Option<List>,
+    pulling: Option<Bar>,
+    pub popup: Option<Popup>,
+    pub toast: Option<(String, bool, Instant)>,
+    stopping: Option<(String, Vec<Target>, Instant)>,
+    pub hits: Vec<(Rect, Hit)>,
+    pub users: HashMap<u32, String>,
+    pub commands: Vec<Command>,
+    wanted: Wanted,
+    sent: bool,
+    /// Set when the choice should be written to the config file.
+    pub save_theme: bool,
+}
+
+impl App {
+    pub fn new(theme: ThemeName) -> Self {
+        Self {
+            snapshot: Snapshot::default(),
+            system: Series::default(),
+            series: HashMap::new(),
+            gpus: Vec::new(),
+            today: HashMap::new(),
+            totals: Vec::new(),
+            totals_since: None,
+            history: None,
+            files: None,
+            file_rows: Vec::new(),
+            file_selected: None,
+            proc_rows: Vec::new(),
+            proc_selected: None,
+            proc_toggled: HashMap::new(),
+            side_files: false,
+            side_app: None,
+            space: HashMap::new(),
+            measuring: None,
+            no_service: None,
+            theme_name: theme,
+            theme: Theme::new(theme),
+            view: View::Apps,
+            range: Range::Live,
+            sorting: Sorting::default(),
+            tables: Vec::new(),
+            search: String::new(),
+            searching: false,
+            paused: false,
+            expanded: HashSet::new(),
+            selected: 0,
+            selected_key: None,
+            row: None,
+            open_ports: false,
+            offset: 0,
+            detail: None,
+            detail_selected: 0,
+            detail_offset: 0,
+            port_offset: 0,
+            scroll: HashMap::new(),
+            scroll_of: None,
+            bars: Vec::new(),
+            focus: None,
+            pulling: None,
+            popup: None,
+            toast: None,
+            stopping: None,
+            hits: Vec::new(),
+            users: kill::users(),
+            commands: Vec::new(),
+            wanted: Wanted::default(),
+            sent: false,
+            save_theme: false,
+        }
+    }
+
+    // ---- data ----
+
+    pub fn update(&mut self, update: Update) {
+        match update {
+            Update::Snapshot(s) => {
+                if self.paused || s.seq == self.snapshot.seq {
+                    return;
+                }
+                let sys = &s.system;
+                let mem = sys.mem_used as f64 / sys.mem_total.max(1) as f64;
+                self.system.push(f64::from(sys.cpu), mem, sys.net, sys.disk);
+                self.series.retain(|id, _| s.apps.iter().any(|a| a.id == *id));
+                for a in &s.apps {
+                    let series = self.series.entry(a.id.clone()).or_default();
+                    series.push(f64::from(a.cpu), a.memory as f64, a.net, a.disk);
+                }
+                self.snapshot = *s;
+            }
+            Update::Service(reason) => {
+                if reason.is_some() && self.no_service.is_none() {
+                    self.range = Range::Live;
+                }
+                self.no_service = reason;
+            }
+            Update::Gpus(g) => self.gpus = g,
+            Update::Today(t) => self.today = t.into_iter().map(|t| (t.app.clone(), t)).collect(),
+            Update::Range(since, t) => {
+                self.totals = t;
+                self.totals_since = Some(since);
+            }
+            Update::History(app, step, points) => self.history = Some((app, step, points)),
+            Update::Files(app, list) => {
+                if self.files.as_ref().is_none_or(|f| f.app != app) {
+                    self.files = Some(Files::new(app));
+                }
+                if let Some(files) = self.files.as_mut().filter(|_| !self.paused) {
+                    files.add(Instant::now(), list);
+                }
+            }
+            Update::Space(app, items) => {
+                if self.measuring.as_ref() == Some(&app) {
+                    self.measuring = None;
+                }
+                self.space.insert(app, (Instant::now(), items));
+            }
+            Update::Killed(action, result) => self.killed(action, result),
+        }
+    }
+
+    fn killed(&mut self, action: Action, result: Result<(), String>) {
+        match (result, action) {
+            (Err(e), _) => self.say(format!("Could not stop it: {e}"), true),
+            (
+                Ok(()),
+                Action::Signal {
+                    targets,
+                    force: false,
+                },
+            ) => {
+                self.say("Asked it to stop…".into(), false);
+                self.stopping = Some(("It is still running".into(), targets, Instant::now()));
+            }
+            (Ok(()), _) => self.say("Stopped".into(), false),
+        }
+    }
+
+    fn say(&mut self, text: String, bad: bool) {
+        self.toast = Some((text, bad, Instant::now()));
+    }
+
+    /// Things that happen by themselves. True when the screen changed.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = self.toast.take_if(|(_, _, at)| at.elapsed() > TOAST).is_some();
+        if let Some((_, targets, at)) = &mut self.stopping {
+            targets.retain(|t| t.pid != std::process::id() && t.alive());
+            if targets.is_empty() {
+                self.stopping = None;
+                self.say("Stopped".into(), false);
+                changed = true;
+            } else if at.elapsed() > FORCE_AFTER && self.popup.is_none() {
+                let (title, targets, _) = self.stopping.take().expect("checked above");
+                let label = format!(
+                    "Force it to stop now ({})",
+                    count(targets.len(), "process", "processes")
+                );
+                self.popup = Some(Popup::Kill {
+                    title,
+                    warning: Some("Forcing gives it no chance to save its work."),
+                    choices: vec![Choice {
+                        label,
+                        action: Action::Signal { targets, force: true },
+                    }],
+                    selected: 0,
+                });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn live_app(&self, id: &AppId) -> Option<&appscope_common::App> {
+        self.snapshot.apps.iter().find(|a| a.id == *id)
+    }
+
+    pub fn user(&self, uid: u32) -> String {
+        self.users.get(&uid).cloned().unwrap_or_else(|| uid.to_string())
+    }
+
+    pub fn gpu_of(&self, app: &appscope_common::App) -> GpuUse {
+        let mut sum = GpuUse::default();
+        for g in &self.gpus {
+            for u in app.processes.iter().filter_map(|p| g.processes.get(&p.pid)) {
+                sum.busy = (sum.busy + u.busy).min(100.0);
+                sum.memory += u.memory;
+            }
+        }
+        sum
+    }
+
+    /// True until the numbers of a newly chosen range have arrived.
+    pub fn loading_range(&self) -> bool {
+        self.range != Range::Live && self.totals_since != self.since()
+    }
+
+    pub fn measuring(&self, app: &AppId) -> bool {
+        self.measuring.as_ref() == Some(app)
+    }
+
+    /// The app that was picked in the list.
+    pub fn picked(&self) -> Option<AppId> {
+        self.selected_key.as_ref().map(|k| k.app.clone())
+    }
+
+    fn matches(&self, id: &AppId) -> Option<u32> {
+        search::score(&self.search, id, self.live_app(id), |uid| self.user(uid))
+    }
+
+    pub fn entries(&self) -> Vec<Entry> {
+        let live = self.snapshot.apps.iter().enumerate();
+        let mut out: Vec<Entry> = live
+            .map(|(i, a)| Entry {
+                id: a.id.clone(),
+                live: Some(i),
+                cpu: f64::from(a.cpu),
+                memory: a.memory,
+                net: a.net,
+                disk: a.disk,
+                top_port: a.ports.first().map(|p| p.port),
+            })
+            .collect();
+        if self.range != Range::Live {
+            let mut totals: HashMap<&AppId, &AppTotals> = HashMap::new();
+            if !self.loading_range() {
+                totals = self.totals.iter().map(|t| (&t.app, t)).collect();
+            }
+            for e in &mut out {
+                let t = totals.remove(&e.id);
+                e.cpu = t.map_or(0.0, |t| t.cpu_secs);
+                e.net = t.map_or_else(Traffic::default, |t| t.net);
+                e.disk = t.map_or_else(DiskIo::default, |t| t.disk);
+                e.top_port = t.and_then(|t| t.ports.first()).map(|p| p.port);
+            }
+            out.extend(totals.into_values().map(|t| Entry {
+                id: t.app.clone(),
+                live: None,
+                cpu: t.cpu_secs,
+                memory: 0,
+                net: t.net,
+                disk: t.disk,
+                top_port: t.ports.first().map(|p| p.port),
+            }));
+        }
+        let mut scored: Vec<(u32, Entry)> = out
+            .into_iter()
+            .filter_map(|e| Some((self.matches(&e.id)?, e)))
+            .collect();
+        let list = self.main_list();
+        scored.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        self.sorting.sort(list, &mut scored, |col, (_, e)| {
+            let running = e.live.map(|i| &self.snapshot.apps[i]);
+            let disk = |n: u64| {
+                let unknown = self.range == Range::Live && running.is_some_and(|a| !a.disk_known);
+                if unknown && e.disk.total() == 0 {
+                    Value::Unknown
+                } else {
+                    n.into()
+                }
+            };
+            match col {
+                Col::Cpu => Value::Number(e.cpu),
+                Col::Memory => running.map_or(Value::Unknown, |_| e.memory.into()),
+                Col::Down => e.net.received.into(),
+                Col::Up => e.net.sent.into(),
+                Col::Read => disk(e.disk.read),
+                Col::Written => disk(e.disk.written),
+                Col::Port => e.top_port.map_or(Value::Unknown, |p| u64::from(p).into()),
+                Col::Gpu => running.map_or(Value::Unknown, |a| self.gpu_of(a).busy.into()),
+                _ => e.id.id.as_str().into(),
+            }
+        });
+        // Better matches first, so Enter opens what was typed.
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// One line per open port, also without traffic.
+    fn open_port_rows(&self) -> Vec<PortRow> {
+        let mut out: Vec<PortRow> = Vec::new();
+        for a in &self.snapshot.apps {
+            for p in a.ports.iter().filter(|p| p.listening && p.reach.is_some()) {
+                let same = |r: &&mut PortRow| r.app == a.id && (r.proto, r.port) == (p.proto, p.port);
+                if let Some(r) = out.iter_mut().find(same) {
+                    r.traffic += p.rate;
+                    continue;
+                }
+                out.push(PortRow {
+                    app: a.id.clone(),
+                    proto: p.proto,
+                    port: p.port,
+                    scope: None,
+                    listening: true,
+                    traffic: p.rate,
+                    reach: p.reach,
+                    published: p.published,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn port_rows(&self) -> Vec<PortRow> {
+        let mut out: Vec<PortRow> = if self.open_ports {
+            self.open_port_rows()
+        } else if self.range == Range::Live {
+            let apps = self.snapshot.apps.iter();
+            apps.flat_map(|a| {
+                a.ports.iter().filter(|p| p.scope.is_some()).map(|p| PortRow {
+                    app: a.id.clone(),
+                    proto: p.proto,
+                    port: p.port,
+                    scope: p.scope,
+                    listening: p.listening,
+                    traffic: p.rate,
+                    reach: p.reach,
+                    published: p.published,
+                })
+            })
+            .collect()
+        } else if self.loading_range() {
+            Vec::new()
+        } else {
+            let apps = self.totals.iter();
+            apps.flat_map(|t| {
+                t.ports.iter().map(|p| PortRow {
+                    app: t.app.clone(),
+                    proto: p.proto,
+                    port: p.port,
+                    scope: Some(p.scope),
+                    listening: false,
+                    traffic: p.total,
+                    reach: None,
+                    published: None,
+                })
+            })
+            .collect()
+        };
+        // Here `:443` means these rows, not every port of a matching app.
+        let (ports, words): (Vec<&str>, Vec<&str>) =
+            self.search.split_whitespace().partition(|w| w.starts_with(':'));
+        let words = words.join(" ").to_lowercase();
+        let mut known = HashMap::new();
+        out.retain(|r| {
+            ports.iter().all(|p| r.port.to_string().starts_with(&p[1..]))
+                && *known.entry(r.app.clone()).or_insert_with(|| {
+                    search::score(&words, &r.app, self.live_app(&r.app), |u| self.user(u)).is_some()
+                })
+        });
+        out.sort_by(|a, b| (&a.app, a.port, a.proto).cmp(&(&b.app, b.port, b.proto)));
+        self.sorting.sort(List::AppPorts, &mut out, |col, r| match col {
+            Col::Name => r.app.id.as_str().into(),
+            Col::Port => u64::from(r.port).into(),
+            Col::Where if self.open_ports => r.reach.map_or(Value::Unknown, |r| (r as u64).into()),
+            Col::Where => scope_name(r.scope).into(),
+            Col::Down => r.traffic.received.into(),
+            Col::Up => r.traffic.sent.into(),
+            _ => r.traffic.total().into(),
+        });
+        out
+    }
+
+    fn main_list(&self) -> List {
+        if self.view == View::Disk {
+            List::DiskUse
+        } else {
+            List::Apps
+        }
+    }
+
+    /// The processes below an app in the list, in the order of that list.
+    pub fn expanded_processes<'a>(&self, app: &'a appscope_common::App) -> Vec<&'a Proc> {
+        let mut out = sorted(app);
+        self.sorting.sort(List::Apps, &mut out, |col, p| match col {
+            Col::Memory => p.memory.into(),
+            Col::Read => p.disk.read.into(),
+            Col::Written => p.disk.written.into(),
+            Col::Name => p.name.as_str().into(),
+            _ => p.cpu.into(),
+        });
+        out
+    }
+
+    /// The table that `s` and `S` are about.
+    fn active_list(&self) -> Option<List> {
+        if self.focus.is_some() {
+            return self.focus;
+        }
+        let below = matches!(self.detail, Some((_, Tab::Network)))
+            && self.detail_selected >= self.live_app(&self.detail.as_ref()?.0)?.ports.len();
+        let first = self.tables.first().map(|(l, _)| *l);
+        if below { Some(List::Connections) } else { first }
+    }
+
+    fn ask_sort(&mut self) {
+        let Some(active) = self.active_list() else {
+            return;
+        };
+        let mut tables = self.tables.clone();
+        tables.sort_by_key(|(l, _)| *l != active);
+        let mut choices: Vec<(List, Col)> = Vec::new();
+        for (list, cols) in tables {
+            for col in cols.into_iter().chain([list.default()]) {
+                if !choices.contains(&(list, col)) {
+                    choices.push((list, col));
+                }
+            }
+        }
+        let now = (active, self.sorting.of(active).0);
+        let selected = choices.iter().position(|c| *c == now).unwrap_or(0);
+        self.popup = Some(Popup::Sort { choices, selected });
+    }
+
+    /// The selectable lines of the current view.
+    pub fn keys(&self) -> Vec<Key> {
+        let app = |app: AppId| Key {
+            app,
+            pid: None,
+            port: None,
+        };
+        match self.view {
+            View::System => Vec::new(),
+            View::Disk => self.entries().into_iter().map(|e| app(e.id)).collect(),
+            View::Network => self
+                .port_rows()
+                .into_iter()
+                .map(|r| Key {
+                    app: r.app,
+                    pid: None,
+                    port: Some((r.proto, r.port, r.scope, r.listening)),
+                })
+                .collect(),
+            View::Apps => {
+                let mut out = Vec::new();
+                for e in self.entries() {
+                    let open = self.expanded.contains(&e.id);
+                    out.push(app(e.id.clone()));
+                    if open && let Some(a) = e.live.map(|i| &self.snapshot.apps[i]) {
+                        out.extend(self.expanded_processes(a).iter().map(|p| Key {
+                            app: e.id.clone(),
+                            pid: Some(p.pid),
+                            port: None,
+                        }));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Keeps the same app selected while the list reorders, and in every view.
+    /// It never moves on to another app by itself.
+    pub fn follow_selection(&mut self) {
+        let keys = self.keys();
+        self.selected = self.selected.min(keys.len().saturating_sub(1));
+        let Some(key) = &self.selected_key else {
+            self.row = (!keys.is_empty()).then_some(self.selected);
+            return;
+        };
+        let same = keys.iter().position(|k| k == key);
+        self.row = same.or_else(|| keys.iter().position(|k| k.app == key.app));
+        if let Some(i) = self.row {
+            self.selected = i;
+            self.selected_key = Some(keys[i].clone());
+        }
+    }
+
+    pub fn current(&self) -> Option<Key> {
+        self.selected_key
+            .clone()
+            .or_else(|| self.keys().into_iter().nth(self.selected))
+    }
+
+    // ---- scrolling ----
+
+    /// Another app has other lists, so those start at the top.
+    pub fn scroll_from_top(&mut self) {
+        let about = self.detail.as_ref().map(|(app, _)| app.clone());
+        let about = about.or_else(|| self.picked());
+        if about != self.scroll_of {
+            self.scroll_of = about;
+            self.scroll.clear();
+        }
+    }
+
+    /// A box that went away or fits again no longer takes the arrow keys.
+    pub fn check_focus(&mut self) {
+        let scrolls = |l: &List| self.bars.iter().any(|b| b.fixed && b.list == *l);
+        self.focus = self.focus.filter(scrolls);
+    }
+
+    fn focus_next(&mut self) {
+        let boxes: Vec<List> = self.bars.iter().filter(|b| b.fixed).map(|b| b.list).collect();
+        let now = boxes.iter().position(|l| Some(*l) == self.focus);
+        self.focus = boxes.get(now.map_or(0, |i| i + 1)).copied();
+        if boxes.is_empty() {
+            self.say("Everything in the boxes is already visible".into(), false);
+        }
+    }
+
+    fn scroll_by(&mut self, list: List, step: isize) {
+        // Drawing limits it to the length of the list.
+        let offset = self.scroll.entry(list).or_default();
+        *offset = offset.saturating_add_signed(step);
+    }
+
+    /// Moves a list so that the bar is where the mouse is.
+    fn pull(&mut self, bar: Bar, y: u16) {
+        let last = bar.track.height.saturating_sub(1).max(1);
+        let at = y.saturating_sub(bar.track.y).min(last) as usize;
+        let to = |n: usize| (at * n + last as usize / 2) / last as usize;
+        if bar.fixed {
+            let hidden = bar.rows.saturating_sub(bar.track.height as usize);
+            self.scroll.insert(bar.list, to(hidden));
+        } else {
+            self.pick_row(bar.first + to(bar.rows.saturating_sub(1)));
+        }
+    }
+
+    fn pick_row(&mut self, i: usize) {
+        if self.on_files_tab() {
+            self.select_file(i);
+        } else if self.on_processes_tab() {
+            self.select_process(i);
+        } else if self.detail.is_some() || self.view == View::System {
+            self.detail_selected = i;
+        } else {
+            self.selected = i;
+            self.selected_key = self.keys().into_iter().nth(i);
+        }
+    }
+
+    // ---- input ----
+
+    pub fn key(&mut self, key: KeyEvent) -> Effect {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('c') => Effect::Quit,
+                KeyCode::Char('u') if self.searching => {
+                    self.set_search(String::new());
+                    Effect::None
+                }
+                _ => Effect::None,
+            };
+        }
+        if self.popup.is_some() {
+            return self.popup_key(key.code);
+        }
+        if self.searching {
+            match key.code {
+                KeyCode::Esc => {
+                    self.searching = false;
+                    self.set_search(String::new());
+                }
+                KeyCode::Enter => {
+                    self.searching = false;
+                    if !self.search.is_empty() {
+                        self.selected_key = self.current();
+                    }
+                }
+                KeyCode::Backspace => {
+                    let mut s = self.search.clone();
+                    s.pop();
+                    self.set_search(s);
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => self.navigate(key.code),
+                KeyCode::Char(c) => {
+                    let s = format!("{}{c}", self.search);
+                    self.set_search(s);
+                }
+                _ => {}
+            }
+            return Effect::None;
+        }
+        match key.code {
+            KeyCode::Char('q') => return Effect::Quit,
+            KeyCode::Char('?') | KeyCode::F(1) => self.popup = Some(Popup::Help),
+            KeyCode::Char('T') => {
+                self.popup = Some(Popup::Themes {
+                    before: self.theme_name,
+                })
+            }
+            KeyCode::Char('b') => self.focus_next(),
+            KeyCode::Esc if self.focus.is_some() => self.focus = None,
+            KeyCode::Char('/') => {
+                self.focus = None;
+                self.detail = None;
+                if self.view == View::System {
+                    self.set_view(View::Apps);
+                }
+                self.searching = true;
+            }
+            // Inside an app the numbers choose its tabs; Esc goes back to the views.
+            KeyCode::Char(c @ '1'..='5') if self.detail.is_some() => {
+                self.set_tab(Tab::ALL[c as usize - '1' as usize]);
+            }
+            KeyCode::Char(c @ '1'..='4') => {
+                self.detail = None;
+                self.set_view(View::ALL[c as usize - '1' as usize]);
+            }
+            KeyCode::Char('t') => {
+                let next = (self.range as usize + 1) % Range::ALL.len();
+                self.set_range(Range::ALL[next]);
+            }
+            KeyCode::Char(' ') => self.paused = !self.paused,
+            KeyCode::Char('k') | KeyCode::Delete => self.ask_kill(),
+            KeyCode::Char('s') => self.ask_sort(),
+            KeyCode::Char('S') => {
+                if let Some(list) = self.active_list() {
+                    self.sorting.choose(list, self.sorting.of(list).0);
+                }
+            }
+            KeyCode::Esc | KeyCode::Backspace => {
+                // One step back at a time: the page, the app, the search.
+                if self.detail.take().is_none() && self.selected_key.take().is_none() {
+                    self.set_search(String::new());
+                }
+            }
+            KeyCode::Enter if self.detail.is_none() => self.open_detail(),
+            KeyCode::Char('o') if self.detail.is_none() => {
+                self.open_ports = self.view != View::Network || !self.open_ports;
+                self.set_view(View::Network);
+            }
+            KeyCode::Char('f') => {
+                if self.detail.is_none() {
+                    self.open_detail();
+                }
+                self.set_tab(Tab::Files);
+            }
+            KeyCode::Right | KeyCode::Left | KeyCode::Enter if self.on_files_tab() => self.fold(key.code),
+            KeyCode::Right | KeyCode::Left | KeyCode::Enter if self.on_processes_tab() => {
+                self.fold_process(key.code);
+            }
+            KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left if self.detail.is_some() => {
+                let forward = matches!(key.code, KeyCode::Tab | KeyCode::Right);
+                let (_, tab) = self.detail.as_ref().expect("checked above");
+                let n = Tab::ALL.len();
+                let next = (*tab as usize + if forward { 1 } else { n - 1 }) % n;
+                self.set_tab(Tab::ALL[next]);
+            }
+            KeyCode::Tab => {
+                let next = (self.view as usize + 1) % View::ALL.len();
+                self.set_view(View::ALL[next]);
+            }
+            KeyCode::Right | KeyCode::Left if self.view == View::Apps => {
+                if let Some(k) = self.current() {
+                    if key.code == KeyCode::Right {
+                        self.expanded.insert(k.app);
+                    } else {
+                        self.expanded.remove(&k.app);
+                        if self.selected_key.is_some() {
+                            self.selected_key = Some(Key { pid: None, ..k });
+                        }
+                    }
+                }
+            }
+            code => self.navigate(code),
+        }
+        Effect::None
+    }
+
+    fn on_files_tab(&self) -> bool {
+        matches!(self.detail, Some((_, Tab::Files)))
+    }
+
+    fn on_processes_tab(&self) -> bool {
+        matches!(self.detail, Some((_, Tab::Processes)))
+    }
+
+    fn select_process(&mut self, i: usize) {
+        self.detail_selected = i.min(self.proc_rows.len().saturating_sub(1));
+        self.proc_selected = self
+            .proc_rows
+            .get(self.detail_selected)
+            .map(|r| tree::key(&r.proc));
+    }
+
+    /// Prepares the lines to draw and keeps the same process selected.
+    pub fn follow_process(&mut self, id: &AppId) {
+        let rows = match self.live_app(id) {
+            Some(app) => {
+                Tree::new(&self.snapshot.apps).rows(app, &self.proc_toggled, &self.sorting, &|u| self.user(u))
+            }
+            None => Vec::new(),
+        };
+        self.proc_rows = rows;
+        let same = |k: ProcKey| self.proc_rows.iter().position(|r| tree::key(&r.proc) == k);
+        match self.proc_selected.and_then(same) {
+            Some(i) => self.detail_selected = i,
+            // Ended, or not chosen yet: take the line that is now in its place.
+            None => self.select_process(self.detail_selected),
+        }
+    }
+
+    fn fold_process(&mut self, code: KeyCode) {
+        let i = self.detail_selected;
+        let Some(row) = self.proc_rows.get(i) else {
+            return;
+        };
+        let (key, depth) = (tree::key(&row.proc), row.depth);
+        let open = match (code, row.open) {
+            (KeyCode::Enter, Some(open)) => !open,
+            (KeyCode::Right, Some(false)) => true,
+            (KeyCode::Left, Some(true)) => false,
+            (KeyCode::Left, _) => {
+                if let Some(up) = self.proc_rows[..i].iter().rposition(|r| r.depth < depth) {
+                    self.select_process(up);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.proc_toggled.insert(key, open);
+    }
+
+    fn select_file(&mut self, i: usize) {
+        self.detail_selected = i.min(self.file_rows.len().saturating_sub(1));
+        self.file_selected = self.file_rows.get(self.detail_selected).map(|r| r.path.clone());
+    }
+
+    /// Takes the lines to draw and keeps the same file selected.
+    pub fn follow_file(&mut self, rows: Vec<Row>) {
+        self.file_rows = rows;
+        let same = |path: &String| self.file_rows.iter().position(|r| r.path == *path);
+        if let Some(i) = self.file_selected.as_ref().and_then(same) {
+            self.detail_selected = i;
+        }
+    }
+
+    /// Opens or closes a folder; left on anything else goes up to its folder.
+    fn fold(&mut self, code: KeyCode) {
+        let i = self.detail_selected;
+        let (Some(row), Some(files)) = (self.file_rows.get(i).cloned(), &mut self.files) else {
+            return;
+        };
+        self.file_selected = Some(row.path.clone());
+        match (code, row.open) {
+            (KeyCode::Enter, Some(open)) => files.set_open(&row.path, !open),
+            (KeyCode::Right, Some(false)) => files.set_open(&row.path, true),
+            (KeyCode::Left, Some(true)) => files.set_open(&row.path, false),
+            (KeyCode::Left, _) => {
+                if let Some(up) = self.file_rows[..i].iter().rposition(|r| r.depth < row.depth) {
+                    self.select_file(up);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn navigate(&mut self, code: KeyCode) {
+        let step: isize = match code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -10,
+            KeyCode::PageDown => 10,
+            KeyCode::Home => isize::MIN,
+            KeyCode::End => isize::MAX,
+            _ => return,
+        };
+        if let Some(list) = self.focus {
+            self.scroll_by(list, step);
+        } else if self.detail.is_some() || self.view == View::System {
+            // Drawing limits it to the length of the list.
+            self.detail_selected = self.detail_selected.saturating_add_signed(step);
+            if self.on_files_tab() {
+                self.select_file(self.detail_selected);
+            } else if self.on_processes_tab() {
+                self.select_process(self.detail_selected);
+            }
+        } else {
+            let keys = self.keys();
+            let last = keys.len().saturating_sub(1);
+            // The first press picks the line that is already highlighted.
+            if self.selected_key.is_some() || step.unsigned_abs() > 1 {
+                self.selected = self.selected.saturating_add_signed(step).min(last);
+            }
+            self.selected_key = keys.get(self.selected).cloned();
+        }
+    }
+
+    fn popup_key(&mut self, code: KeyCode) -> Effect {
+        match &mut self.popup {
+            Some(Popup::Kill {
+                choices, selected, ..
+            }) => match code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Tab => {
+                    *selected = (*selected + 1).min(choices.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    let action = choices.get(*selected).map(|c| c.action.clone());
+                    self.popup = None;
+                    let Some(action) = action else {
+                        return Effect::None;
+                    };
+                    if action.needs_sudo() {
+                        return Effect::Sudo(action);
+                    }
+                    self.start_kill(action);
+                }
+                KeyCode::Esc | KeyCode::Char('q' | 'n') => self.popup = None,
+                _ => {}
+            },
+            Some(Popup::Sort { choices, selected }) => match code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Tab => {
+                    *selected = (*selected + 1).min(choices.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some((list, col)) = choices.get(*selected) {
+                        self.sorting.choose(*list, *col);
+                    }
+                    self.popup = None;
+                }
+                KeyCode::Esc | KeyCode::Char('q' | 's') => self.popup = None,
+                _ => {}
+            },
+            Some(Popup::Themes { before }) => {
+                let before = *before;
+                let n = ThemeName::ALL.len();
+                let i = self.theme_name as usize;
+                match code {
+                    KeyCode::Up => self.set_theme(ThemeName::ALL[(i + n - 1) % n]),
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('T') => {
+                        self.set_theme(ThemeName::ALL[(i + 1) % n])
+                    }
+                    KeyCode::Enter => {
+                        self.save_theme = true;
+                        self.popup = None;
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.set_theme(before);
+                        self.popup = None;
+                    }
+                    _ => {}
+                }
+            }
+            Some(Popup::Help) | None => self.popup = None,
+        }
+        Effect::None
+    }
+
+    pub fn start_kill(&mut self, action: Action) {
+        self.say("Stopping…".into(), false);
+        self.commands.push(Command::Kill(action));
+    }
+
+    pub fn failed(&mut self, text: String) {
+        self.say(text, true);
+    }
+
+    pub fn mouse(&mut self, m: MouseEvent) {
+        if self.popup.is_some() {
+            return;
+        }
+        let at = Position::new(m.column, m.row);
+        match m.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = m.kind == MouseEventKind::ScrollDown;
+                let under = |b: &&Bar| b.fixed && (b.table.contains(at) || b.track.contains(at));
+                if let Some(list) = self.bars.iter().find(under).map(|b| b.list) {
+                    self.scroll_by(list, if down { 1 } else { -1 });
+                } else {
+                    self.focus = None;
+                    self.navigate(if down { KeyCode::Down } else { KeyCode::Up });
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(bar) = self.pulling {
+                    self.pull(bar, m.row);
+                }
+            }
+            MouseEventKind::Up(_) => self.pulling = None,
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.focus = None;
+                self.pulling = self.bars.iter().find(|b| b.track.contains(at)).copied();
+                if let Some(bar) = self.pulling {
+                    return self.pull(bar, m.row);
+                }
+                let hit = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(at))
+                    .map(|(_, h)| *h);
+                match hit {
+                    Some(Hit::View(v)) => {
+                        self.detail = None;
+                        self.set_view(v);
+                    }
+                    Some(Hit::Range(r)) => self.set_range(r),
+                    Some(Hit::Tab(t)) => self.set_tab(t),
+                    Some(Hit::Sort(list, col)) => self.sorting.choose(list, col),
+                    Some(Hit::Row(i)) if self.on_files_tab() => {
+                        let again = i == self.detail_selected;
+                        self.select_file(i);
+                        if again {
+                            self.fold(KeyCode::Enter);
+                        }
+                    }
+                    Some(Hit::Row(i)) if self.on_processes_tab() => {
+                        let again = i == self.detail_selected;
+                        self.select_process(i);
+                        if again {
+                            self.fold_process(KeyCode::Enter);
+                        }
+                    }
+                    // A second click on the same line opens it.
+                    Some(Hit::Row(i))
+                        if self.detail.is_none()
+                            && self.view != View::System
+                            && i == self.selected
+                            && self.selected_key.is_some() =>
+                    {
+                        self.open_detail();
+                    }
+                    Some(Hit::Row(i)) => self.pick_row(i),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_search(&mut self, s: String) {
+        self.search = s;
+        self.selected = 0;
+        self.selected_key = None;
+    }
+
+    /// The picked app stays picked, to see it from another side.
+    fn set_view(&mut self, v: View) {
+        if self.view != v {
+            self.view = v;
+            self.scroll.clear();
+            self.focus = None;
+            self.selected = 0;
+            self.offset = 0;
+            self.detail_selected = 0;
+            self.detail_offset = 0;
+        }
+    }
+
+    fn set_theme(&mut self, name: ThemeName) {
+        self.theme_name = name;
+        self.theme = Theme::new(name);
+    }
+
+    fn set_range(&mut self, r: Range) {
+        if self.no_service.is_some() && r != Range::Live {
+            self.say("History needs the AppScope service".into(), true);
+        } else {
+            self.range = r;
+        }
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        if let Some((app, t)) = &mut self.detail {
+            *t = tab;
+            let app = app.clone();
+            self.detail_selected = 0;
+            self.port_offset = 0;
+            self.scroll.clear();
+            self.focus = None;
+            self.detail_offset = 0;
+            self.file_selected = None;
+            self.proc_selected = None;
+            if tab == Tab::Space {
+                self.measure(&app);
+            }
+        }
+    }
+
+    /// Finds out how much disk space an app takes, unless that is known.
+    fn measure(&mut self, id: &AppId) {
+        let fresh = |(at, _): &(Instant, _)| at.elapsed() < SPACE_FRESH;
+        if self.measuring(id) || self.space.get(id).is_some_and(fresh) {
+            return;
+        }
+        if let Some(live) = self.live_app(id).cloned() {
+            self.measuring = Some(id.clone());
+            self.commands.push(Command::Measure(Box::new(live)));
+        }
+    }
+
+    fn open_detail(&mut self) {
+        if let Some(k) = self.current() {
+            self.detail_selected = 0;
+            self.detail_offset = 0;
+            self.selected_key = Some(k.clone());
+            self.detail = Some((k.app, Tab::Overview));
+            self.set_tab(if k.pid.is_some() {
+                Tab::Processes
+            } else if k.port.is_some() {
+                Tab::Network
+            } else if self.view == View::Disk {
+                Tab::Files
+            } else {
+                Tab::Overview
+            });
+            let live = self.live_app(&self.detail.as_ref().expect("set above").0);
+            self.proc_selected = live
+                .and_then(|a| a.processes.iter().find(|p| Some(p.pid) == k.pid))
+                .map(tree::key);
+        }
+    }
+
+    fn ask_kill(&mut self) {
+        let (id, pid) = match (&self.detail, self.current()) {
+            // The process may belong to another app that this one started.
+            (Some((_, Tab::Processes)), _) if self.proc_selected.is_some() => {
+                let picked = self
+                    .proc_rows
+                    .iter()
+                    .find(|r| Some(tree::key(&r.proc)) == self.proc_selected);
+                let running = |r: &&ProcRow| {
+                    let app = self.live_app(&r.app);
+                    app.is_some_and(|a| a.processes.iter().any(|p| tree::key(p) == tree::key(&r.proc)))
+                };
+                let Some(row) = picked.filter(running) else {
+                    self.say("That process has already ended".into(), true);
+                    return;
+                };
+                (row.app.clone(), Some(row.proc.pid))
+            }
+            (Some((app, _)), _) => (app.clone(), None),
+            (None, Some(k)) => (k.app, k.pid),
+            (None, None) => return,
+        };
+        let Some(app) = self.live_app(&id) else {
+            self.say(format!("{} is not running", id.id), true);
+            return;
+        };
+        let process = pid.and_then(|pid| app.processes.iter().find(|p| p.pid == pid));
+        let choices = kill::choices(app, process);
+        if choices.is_empty() {
+            self.say("The Linux kernel cannot be stopped".into(), true);
+            return;
+        }
+        let warning = kill::warning(app);
+        self.popup = Some(Popup::Kill {
+            title: format!("Stop {}?", id.id),
+            warning,
+            choices,
+            selected: 0,
+        });
+    }
+
+    // ---- requests ----
+
+    fn since(&self) -> Option<i64> {
+        let days = match self.range {
+            Range::Live => return None,
+            Range::Today => return Some(self.wanted.today),
+            Range::Week => 7,
+            Range::Month => 30,
+        };
+        Some(self.wanted.today - (days - 1) * 86400)
+    }
+
+    /// The app on screen, once the selection rests on it: watching is work for
+    /// the kernel, so not while scrolling past.
+    fn settled(&mut self) -> Option<(AppId, Duration)> {
+        let page = self.detail.as_ref().map(|(app, _)| app.clone());
+        let on_screen = page.or_else(|| self.picked());
+        if self.side_app.as_ref().map(|(app, _)| app) != on_screen.as_ref() {
+            self.side_app = on_screen.map(|app| (app, Instant::now()));
+        }
+        let (app, since) = self.side_app.as_ref()?;
+        Some((app.clone(), since.elapsed()))
+    }
+
+    /// Commands to send since the last call.
+    pub fn take_commands(&mut self) -> Vec<Command> {
+        let mut wanted = Wanted {
+            today: today(),
+            ..self.wanted.clone()
+        };
+        self.wanted.today = wanted.today;
+        wanted.since = self.since();
+        // A finished app has nothing live to show, so its page shows today.
+        wanted.history_of = self
+            .detail
+            .clone()
+            .filter(|(app, tab)| {
+                *tab == Tab::Overview && (self.range != Range::Live || self.live_app(app).is_none())
+            })
+            .map(|(app, _)| app);
+        let settled = self.settled();
+        // On every tab of the page, so that the totals keep counting.
+        let files = self.detail.is_some() || self.side_files;
+        wanted.files_of = settled
+            .clone()
+            .filter(|(_, time)| self.detail.is_some() || (files && *time >= SETTLE))
+            .map(|(app, _)| app);
+        if let Some((app, _)) = settled.filter(|(_, time)| *time >= SETTLE_SPACE) {
+            self.measure(&app);
+        }
+        let mut out = std::mem::take(&mut self.commands);
+        if wanted != self.wanted || !self.sent {
+            self.wanted = wanted.clone();
+            out.push(Command::Want(wanted));
+            self.sent = true;
+        }
+        out
+    }
+}
+
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Processes with the busiest first.
+pub fn sorted(app: &appscope_common::App) -> Vec<&Proc> {
+    let mut out: Vec<&Proc> = app.processes.iter().collect();
+    out.sort_by(|a, b| {
+        b.cpu
+            .total_cmp(&a.cpu)
+            .then(b.memory.cmp(&a.memory))
+            .then(a.pid.cmp(&b.pid))
+    });
+    out
+}
+
+/// Midnight in the user's own time zone.
+fn today() -> i64 {
+    let now = jiff::Zoned::now();
+    now.start_of_day()
+        .map_or_else(|_| now.timestamp(), |d| d.timestamp())
+        .as_second()
+}
