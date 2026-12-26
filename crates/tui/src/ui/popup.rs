@@ -20,6 +20,7 @@ const HELP: &[(&str, &str)] = &[
     ("b", "Scroll the next box with a scrollbar; Esc: back"),
     ("o", "Open ports, and who can reach them"),
     ("f", "Files the app opens, reads and writes"),
+    ("n", "Connections: show names or IP addresses"),
     ("l", "Logs of the app; / searches in them, → ← other log"),
     ("→ ←", "Open or close: processes, folders"),
     ("▸", "Closed branch: the numbers are for all processes in it"),

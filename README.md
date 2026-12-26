@@ -146,6 +146,7 @@ connections can be missed. The server needs an Intel or AMD processor.
 | `Enter` | Open the app: overview, processes, network, files, disk space, logs |
 | `o` | Open ports of the whole PC, and who can reach them |
 | `f` | Files the app opens, reads and writes, as a tree |
+| `n` | Connections: show names, such as `github.com`, or IP addresses |
 | `l` | Logs of the app, see below |
 | `→` `←` | Open or close: processes of an app, branches of the process and file trees |
 | `b` | Scroll the next box that has a scrollbar, with `↑` `↓`; `Esc` goes back to the list |
@@ -233,6 +234,10 @@ Choose `Also watch my servers` in the same window. It watches the servers on pag
   port it connects to.
 - **Interface** is the network an app uses, such as Wi-Fi or a VPN. A container shows its Docker
   network.
+- **Names of connections:** press `n` to switch between IP addresses and names. AppScope remembers
+  your choice. It shows the name that an app recently looked up. If that is not known, it asks your
+  DNS server, and that can give the name of a machine at a hosting company. `+1` means that one
+  more name belongs to that address. If there is no name, you see the address.
 - **Can be reached by** shows where a port listens. A firewall can still block it.
 - **Work waits** shows how long programs had to wait for the CPU, memory or disk. A high number
   means that this part slows the PC down.
@@ -265,9 +270,11 @@ Without the service, AppScope still works, but without traffic per app, file lis
 alerts.
 
 The service saves the totals per app and port in `/var/lib/appscope/history.db`: per minute for
-48 hours and per hour for 35 days. Commands, addresses, file names and logs are shown but not saved.
+48 hours and per hour for 35 days. Commands, addresses and their names, file names and logs are
+shown but not saved.
 
-AppScope sends nothing to the internet, except over SSH to a server you choose. The servers you
+AppScope sends nothing to the internet, except over SSH to a server you choose, and questions to
+your DNS server when you show names of connections (`n`). The servers you
 used (address, port, path of the key, sudo or not), your theme and the limits for alerts are saved
 in `~/.config/appscope/config.toml`. The last alerts are kept in memory until you log out. With
 alerts about servers, `~/.local/state/appscope/servers.json` remembers on which networks each server

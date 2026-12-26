@@ -1,6 +1,7 @@
 //! The state of the screen and what every key does. Knows nothing of drawing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use crate::fleet::{Health, State};
 use crate::gpu::{Gpu, GpuUse};
 use crate::kill::{self, Action, Choice, Target};
 use crate::logs::Logs;
+use crate::names::Names;
 use crate::remote::{Rights, Server};
 use crate::search;
 use crate::sort::{Col, List, Sorting, Value};
@@ -34,6 +36,8 @@ const SETTLE_SPACE: Duration = Duration::from_millis(1500);
 const SPACE_FRESH: Duration = Duration::from_secs(300);
 const FORCE_AFTER: Duration = Duration::from_secs(3);
 const MAX_LOG_PIDS: usize = 200;
+/// More connections than anyone looks through.
+const MAX_NAMES: usize = 300;
 const READ_ALERTS_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,6 +392,8 @@ pub struct App {
     pub told: Told,
     pub told_path: Option<PathBuf>,
     told_read: Option<Instant>,
+    pub names: Names,
+    pub save_names: bool,
     pub zone: jiff::tz::TimeZone,
 }
 
@@ -501,6 +507,8 @@ impl App {
             told: Told::default(),
             told_path: None,
             told_read: None,
+            names: Names::default(),
+            save_names: false,
             zone: jiff::tz::TimeZone::system(),
         }
     }
@@ -568,6 +576,8 @@ impl App {
             }
             Update::Killed(action, result) => self.killed(action, result),
             Update::Ended(why) => self.ended = Some(why),
+            Update::Names(found) => self.names.asked(found),
+            Update::Name(address, name) => self.names.looked_up(address, name),
             Update::Users(list, me) => {
                 self.users = list.into_iter().collect();
                 self.server_root = me == 0;
@@ -1066,6 +1076,12 @@ impl App {
             }
             KeyCode::Char('c') => self.ask_server(),
             KeyCode::Char('a') => return Effect::ShowAlerts,
+            KeyCode::Char('n') => {
+                self.names.on = !self.names.on;
+                self.save_names = true;
+                let what = if self.names.on { "names" } else { "IP addresses" };
+                self.say(format!("Connections now show {what}"), false);
+            }
             KeyCode::Char('b') => self.focus_next(),
             KeyCode::Esc if self.focus.is_some() => self.focus = None,
             KeyCode::Char('/') if self.on_logs_tab() => self.searching = true,
@@ -1307,7 +1323,8 @@ impl App {
             }
             KeyCode::Esc | KeyCode::Backspace => self.search_for(String::new()),
             // About apps, and there are none on this page.
-            KeyCode::Char('k' | 'f' | 'l' | 'o' | 't' | 'b' | ' ') | KeyCode::Left | KeyCode::Right => {}
+            KeyCode::Char('k' | 'f' | 'l' | 'n' | 'o' | 't' | 'b' | ' ') | KeyCode::Left | KeyCode::Right => {
+            }
             _ => return None,
         }
         Some(Effect::None)
@@ -2109,6 +2126,19 @@ impl App {
         self.server.as_ref().is_none_or(|s| s.rights.udp)
     }
 
+    /// Of the app on screen, when names are to be shown for them.
+    fn addresses(&self) -> Vec<IpAddr> {
+        let page = self.detail.as_ref().map(|(app, _)| app.clone());
+        let app = page.or_else(|| self.picked()).filter(|_| self.names.on);
+        let live = app.as_ref().and_then(|id| self.live_app(id));
+        let connections = live.map(|a| a.connections.as_slice()).unwrap_or_default();
+        let mut out: Vec<IpAddr> = connections.iter().map(|c| c.remote).collect();
+        out.sort_unstable();
+        out.dedup();
+        out.truncate(MAX_NAMES);
+        out
+    }
+
     fn log_target(&self, id: &AppId) -> LogTarget {
         let live = self.live_app(id);
         let processes = live.map(|a| a.processes.as_slice()).unwrap_or_default();
@@ -2151,6 +2181,7 @@ impl App {
             .as_ref()
             .filter(|(_, tab)| *tab == Tab::Logs)
             .map(|(id, _)| self.log_target(id));
+        wanted.names_of = self.addresses();
         wanted.log = self.logs_tab().and_then(|l| l.reading());
         if let Some((app, _)) = settled.filter(|(_, time)| *time >= SETTLE_SPACE) {
             self.measure(&app);

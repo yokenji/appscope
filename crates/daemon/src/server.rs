@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use appscope_collector::logs;
+use appscope_collector::{logs, names};
 use appscope_common::AppId;
 use appscope_common::protocol::{self, FileUse, Request, Response};
 
@@ -160,6 +160,7 @@ fn answer(shared: &Shared, request: Request) -> Response {
         | Request::ReadLog { .. } => {
             return Response::Error("unexpected request".into());
         }
+        Request::Names(addresses) => return Response::Names(names::recent(&addresses)),
         // Only the names: the user reads the files with their own rights.
         Request::OpenLogs { pids } => return Response::OpenLogs(logs::open_logs(&pids)),
         Request::History { since } => history().totals(unix_time(), since).map(Response::History),

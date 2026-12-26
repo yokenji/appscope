@@ -16,7 +16,7 @@ use std::{fs, process, thread};
 use appscope_collector::files::Tracing;
 use appscope_collector::sampler::Sampler;
 use appscope_collector::sockets::Sockets;
-use appscope_collector::{logs, manage};
+use appscope_collector::{logs, manage, names};
 use appscope_common::Snapshot;
 use appscope_common::protocol::{self, READY, Request, Response};
 
@@ -135,6 +135,7 @@ fn serve(in_kernel: bool, job: &mut Option<Job>) -> io::Result<()> {
                     None => Response::Files(Vec::new()),
                 }
             }
+            Request::Names(addresses) => Response::Names(names::recent(&addresses)),
             Request::FindLogs(target) => {
                 let open = logs::open_logs(&target.pids);
                 Response::Logs(logs::find(&target, open))

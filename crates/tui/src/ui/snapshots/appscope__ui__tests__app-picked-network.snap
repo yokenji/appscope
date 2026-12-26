@@ -44,5 +44,5 @@ expression: screen
 "  │                                                                                        │ │                                                     │  "
 "  │                                                                                        │ │                                                     │  "
 "  ╰────────────────────────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────────────╯  "
-"    Esc whole PC  / search  Enter details  f files  l logs  o open ports  k stop  s sort  t range  T theme  ? help  c connect  a alerts  q quit       "
+"    Esc whole PC  / search  Enter details  f files  l logs  o open ports  n show names  k stop  s sort  t range  ? help  c connect  q quit            "
 "                                                                                                                                                      "

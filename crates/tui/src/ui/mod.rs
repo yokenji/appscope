@@ -6,7 +6,7 @@ mod logs;
 mod popup;
 mod servers;
 mod system;
-mod widgets;
+pub mod widgets;
 
 pub use lists::scope_name;
 
@@ -456,8 +456,8 @@ fn two_graphs(
 
 /// What to leave out first when the line with keys is too long. The other keys
 /// always stay, such as `?`, which shows them all.
-const LEAVE_OUT: [&str; 22] = [
-    "a", "T", "→", "l", "f", "b", "t", "s", "c", "o", "Space", "End", "← →", "→ ←", "k", "/", "-", "+",
+const LEAVE_OUT: [&str; 23] = [
+    "a", "T", "→", "l", "f", "b", "t", "s", "c", "o", "Space", "End", "← →", "→ ←", "n", "k", "/", "-", "+",
     "1-6 Tab", "↑↓", "Enter", "Esc",
 ];
 
@@ -494,6 +494,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         let boxes = app.bars.iter().any(|b| b.fixed);
         let server = app.server.is_some();
         let on_tree = matches!(app.detail, Some((_, Tab::Files | Tab::Processes)));
+        let names = if app.names.on { "show IPs" } else { "show names" };
         let keys: &[(&str, &str)] = if app.focus.is_some() {
             &[
                 ("↑↓", "scroll this box"),
@@ -540,6 +541,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Esc", "back"),
                 ("1-6 Tab", "choose tab"),
                 ("↑↓", "select"),
+                ("n", names),
                 ("b", "scroll boxes"),
                 ("k", "stop"),
                 ("s", "sort"),
@@ -555,6 +557,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ("l", "logs"),
                 ("→", "expand"),
                 ("o", "open ports"),
+                ("n", names),
                 ("b", "scroll boxes"),
                 ("k", "stop"),
                 ("s", "sort"),
@@ -577,6 +580,11 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             "Esc" => app.focus.is_some() || app.detail.is_some() || app.selected_key.is_some(),
             "b" => boxes,
             "o" => app.view == View::Network,
+            // Only where connections are on screen.
+            "n" => match app.detail {
+                Some((_, tab)) => tab == Tab::Network,
+                None => app.view == View::Network && app.selected_key.is_some(),
+            },
             "→" => app.view == View::Apps,
             "f" => app.follows_files(),
             "t" => !server,
@@ -1264,6 +1272,50 @@ mod tests {
         press(&mut a, "↓");
         let screen = render(&mut a, 120, 30);
         assert!(screen.contains("Limited data") && screen.contains("Network no service"));
+    }
+
+    #[test]
+    fn connections_show_names_or_addresses() {
+        let mut a = app(ThemeName::ModernDark);
+        let id = a
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| {
+                a.connections
+                    .iter()
+                    .any(|c| c.remote.to_string() == "203.0.113.7")
+            })
+            .unwrap()
+            .id
+            .clone();
+        a.detail = Some((id, Tab::Network));
+        let wanted = |a: &mut App| {
+            let all = a.take_commands().into_iter();
+            let mut last = all.filter_map(|c| match c {
+                Command::Want(w) => Some(w.names_of),
+                _ => None,
+            });
+            last.next_back()
+        };
+        assert_eq!(wanted(&mut a), Some(Vec::new()));
+        let screen = render(&mut a, 120, 38);
+        assert!(screen.contains("203.0.113.7") && screen.contains("n show names"));
+        press(&mut a, "n");
+        assert!(a.names.on && std::mem::take(&mut a.save_names));
+        assert!(render(&mut a, 120, 38).contains("Connections now show names"));
+        a.toast = None;
+        assert!(wanted(&mut a).unwrap().contains(&[203, 0, 113, 7].into()));
+        // Until a name is found, the address stays.
+        assert!(render(&mut a, 120, 38).contains("203.0.113.7"));
+        a.update(Update::Names(demo::names()));
+        insta::assert_snapshot!("names", render(&mut a, 120, 38));
+        a.detail = None;
+        press(&mut a, "2↓");
+        let side = render(&mut a, 120, 38);
+        assert!(side.contains("n show IPs"), "{side}");
+        press(&mut a, "n");
+        assert!(!render(&mut a, 120, 38).contains("example.com"));
     }
 
     #[test]

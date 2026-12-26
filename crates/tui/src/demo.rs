@@ -1,5 +1,6 @@
 //! Made-up data for tests and `appscope --demo`.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use appscope_common::logs::{Level, LogLine, LogSource, LogState, LogUpdate};
@@ -94,6 +95,11 @@ fn port(app: &mut App, port: u16, listening: bool, scope: Scope, sent: u64, rece
         rtt_us: 14_000,
         resent: 2,
     });
+}
+
+pub fn names() -> Vec<(IpAddr, Vec<String>)> {
+    let names = vec!["files.example.com".into(), "example.com".into()];
+    vec![([203, 0, 113, 7].into(), names)]
 }
 
 pub fn snapshot(step: u64) -> Snapshot {

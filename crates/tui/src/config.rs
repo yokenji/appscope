@@ -40,6 +40,20 @@ pub fn save(path: &Path, theme: ThemeName) -> io::Result<()> {
     write(path, &table)
 }
 
+/// Whether to show names instead of addresses.
+pub fn names(path: &Path) -> bool {
+    table(path)
+        .get("names")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_default()
+}
+
+pub fn save_names(path: &Path, on: bool) -> io::Result<()> {
+    let mut table = table(path);
+    table.insert("names".into(), on.into());
+    write(path, &table)
+}
+
 /// The servers used before, the latest first.
 pub fn servers(path: &Path) -> Vec<Server> {
     servers_in(&table(path), "servers")
@@ -168,6 +182,19 @@ fn write(path: &Path, table: &toml::Table) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_names_next_to_the_rest() {
+        let dir = std::env::temp_dir().join(format!("appscope-names-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        assert!(!names(&path));
+        save(&path, ThemeName::Minimal).unwrap();
+        save_names(&path, true).unwrap();
+        assert!(names(&path) && load(&path) == ThemeName::Minimal);
+        save_names(&path, false).unwrap();
+        assert!(!names(&path));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn theme_survives_a_restart() {

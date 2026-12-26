@@ -12,6 +12,7 @@ mod gpu;
 mod guard;
 mod kill;
 mod logs;
+mod names;
 mod remote;
 mod search;
 mod sort;
@@ -143,7 +144,7 @@ impl Start {
         }
         let mut app = App::new(theme);
         app.servers = self.servers();
-        self.alerts(&mut app);
+        self.choices(&mut app);
         Session {
             app,
             commands,
@@ -176,7 +177,7 @@ impl Start {
         let mut app = App::new(theme);
         app.watch_server(server.clone());
         app.servers = self.servers();
-        self.alerts(&mut app);
+        self.choices(&mut app);
         Session {
             app,
             commands,
@@ -209,7 +210,9 @@ impl Start {
         }
     }
 
-    fn alerts(&self, app: &mut App) {
+    /// What the user chose before.
+    fn choices(&self, app: &mut App) {
+        app.names.on = self.config.as_deref().is_some_and(config::names);
         app.limits = self
             .config
             .as_deref()
@@ -339,6 +342,12 @@ fn run(
             && let Err(e) = config::save(path, app.theme_name)
         {
             app.failed(format!("Could not save the theme: {e}"));
+        }
+        if std::mem::take(&mut app.save_names)
+            && let Some(path) = &start.config
+            && let Err(e) = config::save_names(path, app.names.on)
+        {
+            app.failed(format!("Could not save that choice: {e}"));
         }
         if std::mem::take(&mut app.save_limits)
             && let Some(path) = &start.config

@@ -2,6 +2,7 @@
 //! running, or from a server.
 
 use std::io::{BufReader, Read, Write};
+use std::net::IpAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use appscope_common::{App, AppId, Snapshot};
 
 use crate::gpu::{Gpu, GpuReader};
 use crate::logs::Reading;
+use crate::names::Lookup;
 use crate::remote::{self, Server};
 use crate::space::{self, Item};
 use crate::{demo, kill};
@@ -32,6 +34,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 const HISTORY_POINTS: u32 = 240;
 /// An app can open another log file at any time.
 const FIND_LOGS_EVERY: Duration = Duration::from_secs(5);
+const FIND_NAMES_EVERY: Duration = Duration::from_secs(4);
 
 /// What the screen needs besides the snapshot.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,6 +47,19 @@ pub struct Wanted {
     /// The app whose logs are on screen, and the one that is chosen.
     pub logs_of: Option<LogTarget>,
     pub log: Option<Reading>,
+    /// The addresses on screen, when they are to be shown as names.
+    pub names_of: Vec<IpAddr>,
+}
+
+impl Wanted {
+    /// Connections come and go all the time, so that alone is no hurry.
+    fn hurries(&self, before: &Self) -> bool {
+        let rest = |w: &Self| Self {
+            names_of: Vec::new(),
+            ..w.clone()
+        };
+        rest(self) != rest(before) || self.names_of.is_empty() != before.names_of.is_empty()
+    }
 }
 
 pub enum Command {
@@ -68,6 +84,9 @@ pub enum Update {
     Killed(kill::Action, Result<(), String>),
     /// The names on a server, and as which user the helper runs there.
     Users(Vec<(u32, String)>, u32),
+    /// What apps asked for, and what the network says.
+    Names(Vec<(IpAddr, Vec<String>)>),
+    Name(IpAddr, String),
     /// The connection to the server is over, and why.
     Ended(String),
 }
@@ -89,6 +108,42 @@ impl LogsFound {
         }
         self.0 = Some((target.app.clone(), Instant::now()));
         Some(target)
+    }
+}
+
+/// Decides when to ask for names, because apps forget them after some minutes.
+struct NamesFound {
+    asked: Option<(Instant, Vec<IpAddr>)>,
+    lookup: Lookup,
+}
+
+impl NamesFound {
+    fn new(updates: &Sender<Update>, server: bool) -> Self {
+        Self {
+            asked: None,
+            lookup: Lookup::new(updates.clone(), server),
+        }
+    }
+
+    /// `client` is the service or the helper, when there is one.
+    fn update<R: Read, W: Write>(
+        &mut self,
+        client: Option<&mut Client<R, W>>,
+        wanted: &[IpAddr],
+    ) -> Result<Option<Update>> {
+        let fresh = |(at, last): &(Instant, Vec<IpAddr>)| at.elapsed() < FIND_NAMES_EVERY && last == wanted;
+        if wanted.is_empty() || self.asked.as_ref().is_some_and(fresh) {
+            return Ok(None);
+        }
+        self.asked = Some((Instant::now(), wanted.to_vec()));
+        let found = match client.map(|c| c.ask(&Request::Names(wanted.to_vec()))) {
+            Some(Ok(Response::Names(found))) => found,
+            Some(Err(e)) => return Err(e),
+            _ => Vec::new(),
+        };
+        let unknown = wanted.iter().filter(|a| !found.iter().any(|(b, _)| b == *a));
+        self.lookup.want(unknown.copied());
+        Ok(Some(Update::Names(found)))
     }
 }
 
@@ -147,6 +202,7 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
     let mut measuring: Arc<AtomicBool> = Arc::default();
     let mut logs_found = LogsFound::default();
     let mut log = logs::Reader::default();
+    let mut names = NamesFound::new(updates, false);
     let mut next = Instant::now();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -157,8 +213,10 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
                     if history(&w) != history(&wanted) {
                         history_at = None;
                     }
+                    if w.hurries(&wanted) {
+                        next = Instant::now();
+                    }
                     wanted = w;
-                    next = Instant::now();
                 }
                 continue;
             }
@@ -210,6 +268,10 @@ fn run(socket: &Path, commands: &Receiver<Command>, updates: &Sender<Update>) ->
         } else {
             let sampler = local.get_or_insert_with(|| Sampler::new(desktop_dirs()));
             updates.send(Update::Snapshot(Box::new(sampler.sample(None).0)))?;
+        }
+        // When the service fails here, the next round notices it.
+        if let Ok(Some(found)) = names.update(client.as_mut(), &wanted.names_of) {
+            updates.send(found)?;
         }
         // The service only knows the names of the log files; we read them.
         if let Some(target) = logs_found.due(&wanted) {
@@ -330,6 +392,7 @@ fn follow_remote(
     let mut retry = Instant::now();
     let mut wanted = Wanted::default();
     let mut logs_found = LogsFound::default();
+    let mut names = NamesFound::new(updates, true);
     // What the server is stopping or restarting.
     let mut job: Option<kill::Action> = None;
     let mut next = Instant::now();
@@ -340,6 +403,7 @@ fn follow_remote(
                 if w.log != wanted.log
                     || w.logs_of.is_some() != wanted.logs_of.is_some()
                     || w.files_of != wanted.files_of
+                    || w.names_of.is_empty() != wanted.names_of.is_empty()
                 {
                     next = Instant::now();
                 }
@@ -363,7 +427,7 @@ fn follow_remote(
             Err(RecvTimeoutError::Timeout) => next = Instant::now() + EVERY,
         }
         if let Some(l) = link {
-            match poll_remote(l, &mut greeted, &wanted, &mut logs_found, &mut job) {
+            match poll_remote(l, &mut greeted, &wanted, &mut logs_found, &mut names, &mut job) {
                 Ok(list) => {
                     for update in list {
                         updates.send(update)?;
@@ -425,6 +489,7 @@ fn poll_remote(
     greeted: &mut bool,
     wanted: &Wanted,
     logs_found: &mut LogsFound,
+    names: &mut NamesFound,
     job: &mut Option<kill::Action>,
 ) -> Result<Vec<Update>> {
     let mut client = Client {
@@ -447,6 +512,7 @@ fn poll_remote(
     if let Some(app) = &wanted.files_of {
         out.push(ask_files(&mut client, app)?);
     }
+    out.extend(names.update(Some(&mut client), &wanted.names_of)?);
     if job.is_some()
         && let Response::Managed(Some(result)) = client.ask(&Request::Managed)?
         && let Some(action) = job.take()
@@ -517,6 +583,7 @@ pub fn start_demo(commands: Receiver<Command>, updates: Sender<Update>) {
                     } else {
                         read = None;
                     }
+                    let _ = updates.send(Update::Names(demo::names()));
                     watching = w.files_of.clone();
                     if let Some(app) = w.files_of {
                         let _ = updates.send(Update::Files(app, Ok(demo::files(step))));

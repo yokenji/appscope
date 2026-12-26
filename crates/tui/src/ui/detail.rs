@@ -209,7 +209,7 @@ fn connection_rows(f: &mut Frame, app: &mut App, live: &Live, area: Rect, delay:
         .iter()
         .map(|c| {
             let mut row = vec![
-                Line::raw(cut(&c.remote.to_string(), width)),
+                Line::raw(app.names.text(c.remote, width)),
                 Line::raw(c.remote_port.to_string()),
                 Line::raw(rate(c.rate.received)),
                 Line::raw(rate(c.rate.sent)),
@@ -227,7 +227,10 @@ fn sorted_connections(app: &App, live: &Live) -> Vec<Connection> {
     let mut list = live.connections.clone();
     app.sorting
         .sort(List::Connections, &mut list, |col, c| match col {
-            Col::Where => Value::Address(c.remote),
+            Col::Where => match app.names.name(c.remote) {
+                Some(name) => name.into(),
+                None => Value::Address(c.remote),
+            },
             Col::Port => u64::from(c.remote_port).into(),
             Col::OwnPort => u64::from(c.local_port).into(),
             Col::Pid => u64::from(c.pid).into(),
@@ -825,7 +828,7 @@ fn connections(f: &mut Frame, app: &mut App, a: &Live, area: Rect) {
         .iter()
         .map(|c| {
             let mut row = vec![
-                Line::raw(cut(&c.remote.to_string(), width)),
+                Line::raw(app.names.text(c.remote, width)),
                 Line::raw(cut(&port_text(c.proto, c.remote_port), 18)),
                 Line::raw(cut(c.via.as_deref().unwrap_or("?"), 15)),
             ];

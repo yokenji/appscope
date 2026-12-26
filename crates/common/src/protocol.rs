@@ -2,6 +2,7 @@
 //! followed by a postcard message. The client asks, the service answers.
 
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use crate::{AppId, DiskIo, Proto, Scope, Snapshot, Traffic};
 
 pub const SOCKET: &str = "/run/appscope/appscope.sock";
 /// Increase on every change to the messages or shared types.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// The line after which the helper on a server speaks this protocol.
 pub const READY: &str = "APPSCOPE-READY";
 const MAX_MESSAGE: u32 = 64 << 20;
@@ -58,6 +59,8 @@ pub enum Request {
     Manage(Order),
     /// Whether that is done.
     Managed,
+    /// The names that apps recently looked up for these addresses.
+    Names(Vec<IpAddr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +83,8 @@ pub enum Response {
     Log(LogUpdate),
     /// `None` while it is still busy.
     Managed(Option<Result<(), String>>),
+    /// Only the addresses with a known name.
+    Names(Vec<(IpAddr, Vec<String>)>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
