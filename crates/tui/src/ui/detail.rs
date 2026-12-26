@@ -11,8 +11,8 @@ use ratatui::text::{Line, Span};
 
 use super::lists::{kind_name, port_text, reach_text, scope_name};
 use super::widgets::{
-    Column, column, cut, cut_start, graph, panel, rest, scroll_table, sort_table, sortable, text_column,
-    title,
+    Column, column, cut, cut_start, gap, graph, panel, rest, scroll_table, sort_table, sortable, text_column,
+    text_inset, title,
 };
 use crate::app::{App, Hit, Range, Series, Tab, View, count, sorted};
 use crate::files::{Files, Row};
@@ -110,8 +110,11 @@ pub fn side(f: &mut Frame, app: &mut App, area: Rect) {
                 Layout::vertical([Constraint::Length(items.min(rest.height / 3)), Constraint::Min(0)])
                     .areas(rest);
             space_table(f, app, &id, space, false);
+            // With less room there are only column titles in it.
             app.side_files = tree.height >= 4;
-            side_tree(f, app, &id, tree);
+            if app.side_files {
+                side_tree(f, app, &id, tree);
+            }
         }
         _ => {
             let links = live.links.len().clamp(1, 2) as u16;
@@ -127,8 +130,11 @@ pub fn side(f: &mut Frame, app: &mut App, area: Rect) {
             side_network(f, app, live, links, net);
             side_space(f, app, &id, space);
             side_processes(f, app, live, processes);
+            // With less room there are only column titles in it.
             app.side_files = tree.height >= 4;
-            side_tree(f, app, &id, tree);
+            if app.side_files {
+                side_tree(f, app, &id, tree);
+            }
         }
     }
 }
@@ -478,9 +484,11 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|(i, tb)| format!(" {} {} ", i + 1, tb.label()))
         .collect();
     let used: usize = tabs.iter().map(String::len).sum();
-    let name = cut(&id.id, (area.width as usize).saturating_sub(used + 3).max(8));
-    f.buffer_mut().set_string(area.x + 1, area.y, &name, t.strong());
-    let mut x = area.x + 3 + name.chars().count() as u16;
+    let from = area.x + text_inset(&t);
+    let room = (area.right() - from) as usize;
+    let name = cut(&id.id, room.saturating_sub(used + 2).max(8));
+    f.buffer_mut().set_string(from, area.y, &name, t.strong());
+    let mut x = from + 2 + name.chars().count() as u16;
     for (tb, text) in Tab::ALL.into_iter().zip(tabs) {
         let w = text.len() as u16;
         if x + w > area.right() {
@@ -529,7 +537,11 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
         (Tab::Logs, _) => super::logs::page(f, app, &id, body),
         (_, None) => put(
             f,
-            body,
+            Rect {
+                x: from,
+                width: body.right() - from,
+                ..body
+            },
             &[Line::styled(
                 "Not running now. The Overview tab shows what it used.",
                 t.dimmed(),
@@ -628,7 +640,9 @@ fn overview(f: &mut Frame, app: &App, id: &AppId, live: Option<&Live>, area: Rec
 fn charts(f: &mut Frame, app: &App, area: Rect, list: [Chart; 6]) {
     let rows: [Rect; 3] = Layout::vertical([Constraint::Fill(1); 3]).areas(area);
     let cells = rows.into_iter().flat_map(|r| {
-        let two: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2]).areas(r);
+        let two: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2])
+            .spacing(gap(&app.theme))
+            .areas(r);
         two
     });
     for (cell, (name, value, data, m)) in cells.zip(list) {

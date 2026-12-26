@@ -5,23 +5,23 @@ CPU, memory, GPU, disk, and network traffic per port. It can also watch a Linux 
 SSH, without installing anything there.
 
 ```
- AppScope
- 1 Apps  2 Network  3 Disk  4 System  5 Servers   Live  Today  7 days  30 days
-╭ CPU 61.1% ───────╮╭ Memory 34G/62G ──╮╭ Network 2.1M/s ──╮╭ Disk 11.2M/s ────╮
-│ ⣠⣴⣿⣿⣿⣷⣤⡀         ││ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣀⣀⣀⣀⣀⣀⣀ ││ ↓ 1.9M  ⣶⣿⣿⣿⣿⣿⣶⣶ ││ R 977K  ⣿⣿⣿⣿⣿⣿⣿⣿ │
-│ ⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢀⣠⣶ ││ swap ⣇⣀⣀⣀⣀  2.0G ││         ⣿⣿⣿⣿⣿⣿⣿⣿ ││         ⣿⣿⣿⣿⣿⣿⣿⣿ │
-│ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ ││ gpu  ⣇⣀⣀⣀⣀ 12.0% ││ ↑ 137K  ⣿⣿⣿⣿⣿⣿⣿⣿ ││ W 10.2M ⣄⣀⣀⣀⣀⣠⣶⣿ │
-╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯
-╭ Apps 6 ──────────────────────────────────────────────────────────────────────╮
-│ APP                                              CPU▾    MEM       ↓       ↑ │
-│ llama-server                        ⣿⣿⣿⣿⣀⣀⣀⣀    51.8%   6.0G       ·       · │
-│ Google Chrome                       ⣇⣀⣀⣀⣀⣀⣀⣀     4.3%   4.1G    1.8M    117K │
-│ Slack                               ⣇⣀⣀⣀⣀⣀⣀⣀     3.6%   1.2G       ·       · │
-│ shop-postgres-1 docker              ⣇⣀⣀⣀⣀⣀⣀⣀     1.2%   210M    3.9K    8.8K │
-│ Linux kernel                        ⣇⣀⣀⣀⣀⣀⣀⣀     0.2%     0B       ·       · │
-│ systemd-resolved service            ⣇⣀⣀⣀⣀⣀⣀⣀     0.1%  24.0M    700B    900B │
-╰──────────────────────────────────────────────────────────────────────────────╯
- / search  Enter details  k stop  s sort  t range  ? help  c connect  q quit
+  AppScope
+  1 Apps  2 Network  3 Disk  4 System  5 Servers      Live  Today  7d  30d
+╭ CPU 61.1% ─────╮ ╭ Memory 34G/62G ╮ ╭ Network 2.1M/s ╮ ╭ Disk 11.2M/s ───╮
+│ ⣿⣿⣿⣷⣤⡀         │ │ ⣿⣿⣿⣿⣿⣿⣿⣇⣀⣀⣀⣀⣀⣀ │ │ ↓ 1.9M  ⣿⣿⣿⣿⣶⣶ │ │ R 977K  ⣿⣿⣿⣿⣿⣿⣿ │
+│ ⣿⣿⣿⣿⣿⣿⣦⣄   ⢀⣠⣶ │ │ swap ⣇⣀⣀  2.0G │ │         ⣿⣿⣿⣿⣿⣿ │ │         ⣿⣿⣿⣿⣿⣿⣿ │
+│ ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ │ │ gpu  ⣇⣀⣀ 12.0% │ │ ↑ 137K  ⣿⣿⣿⣿⣿⣿ │ │ W 10.2M ⣀⣀⣀⣀⣠⣶⣿ │
+╰────────────────╯ ╰────────────────╯ ╰────────────────╯ ╰─────────────────╯
+╭ Apps 6 ──────────────────────────────────────────────────────────────────╮
+│ APP                                        CPU▾      MEM       ↓       ↑ │
+│ llama-server                    ⣿⣿⣿⣿⣀⣀⣀⣀  51.8%     6.0G       ·       · │
+│ Google Chrome                   ⣇⣀⣀⣀⣀⣀⣀⣀   4.3%     4.1G    1.8M    117K │
+│ Slack                           ⣇⣀⣀⣀⣀⣀⣀⣀   3.6%     1.2G       ·       · │
+│ shop-postgres-1 docker          ⣇⣀⣀⣀⣀⣀⣀⣀   1.2%     210M    3.9K    8.8K │
+│ Linux kernel                    ⣇⣀⣀⣀⣀⣀⣀⣀   0.2%       0B       ·       · │
+│ systemd-resolved service        ⣇⣀⣀⣀⣀⣀⣀⣀   0.1%    24.0M    700B    900B │
+╰──────────────────────────────────────────────────────────────────────────╯
+  / search  Enter details  k stop  s sort  ? help  c connect  q quit
 ```
 
 The example shows made-up data.

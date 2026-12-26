@@ -5,7 +5,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::widgets::{alarm, bar, column, cut, cut_start, panel, sort_table, sortable, text_column, title};
+use super::widgets::{
+    alarm_cell, bar, column, cut, cut_start, panel, sort_table, sortable, text_column, title,
+};
 use crate::app::{App, FleetRow, Hit};
 use crate::fleet::{Health, State};
 use crate::format::{percent, rate};
@@ -32,17 +34,17 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
     let mut columns = vec![
         (text_column("SERVER", name), Col::Name),
         (text_column("", BAR), Col::Cpu),
-        (column("CPU", 8), Col::Cpu),
+        (column("CPU  ", 8), Col::Cpu),
         (text_column("", BAR), Col::Memory),
-        (column("MEM", 6), Col::Memory),
-        (column("DISK", DISK), Col::Used),
+        (column("MEM  ", 6), Col::Memory),
+        (column("DISK  ", DISK), Col::Used),
     ];
     if show_net {
         columns.push((column("↓", 7), Col::Down));
         columns.push((column("↑", 7), Col::Up));
     }
     if show_app {
-        columns.push((text_column("BUSIEST APP", 0), Col::Busiest));
+        columns.push((text_column("  BUSIEST APP", 0), Col::Busiest));
     }
     let columns = sortable(app, List::Servers, columns);
     let name = columns[0].0.width;
@@ -94,7 +96,7 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
 fn numbers(t: &Theme, h: &Health, net: bool, app: bool) -> Vec<Line<'static>> {
     let number = |share: f64, m: Metric, text: String| {
         let color = if share >= 0.75 { t.level(m, share) } else { t.text };
-        Line::styled(text + alarm(share), Style::new().fg(color))
+        Line::styled(text + alarm_cell(share), Style::new().fg(color))
     };
     let cpu = h.cpu / 100.0;
     let mut out = vec![
@@ -105,7 +107,7 @@ fn numbers(t: &Theme, h: &Health, net: bool, app: bool) -> Vec<Line<'static>> {
         match &h.disk {
             Some((mount, share)) => {
                 let text = whole(*share);
-                let room = (DISK as usize).saturating_sub(text.len() + alarm(*share).len() + 1);
+                let room = (DISK as usize).saturating_sub(text.len() + alarm_cell(*share).len() + 1);
                 let text = format!("{} {text}", cut_start(mount, room));
                 number(*share, Metric::Disk, text)
             }
@@ -120,7 +122,11 @@ fn numbers(t: &Theme, h: &Health, net: bool, app: bool) -> Vec<Line<'static>> {
     }
     if app {
         out.push(match &h.busiest {
-            Some(id) => super::lists::name(t, id, true),
+            Some(id) => {
+                let mut line = super::lists::name(t, id, true);
+                line.spans.insert(0, Span::raw("  "));
+                line
+            }
             None => Line::raw(""),
         });
     }

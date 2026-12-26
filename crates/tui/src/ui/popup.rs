@@ -13,8 +13,7 @@ use crate::theme::{Theme, ThemeName};
 
 const HELP: &[(&str, &str)] = &[
     ("/", "Search by name, command, user, PID or :port"),
-    ("PgUp PgDn", "Move faster"),
-    ("↑ ↓", "Pick an app: everything shows that app; Esc: whole PC"),
+    ("↑ ↓", "Pick an app; PgUp PgDn: faster; Esc: whole PC"),
     ("Enter", "Open the app; Esc goes back"),
     ("1-6  Tab", "Inside an app: choose a tab"),
     ("b", "Scroll the next box with a scrollbar; Esc: back"),
@@ -34,7 +33,6 @@ const HELP: &[(&str, &str)] = &[
     ("Space", "Pause"),
     ("Esc", "Back, or clear the search"),
     ("q", "On a server: go back; otherwise quit"),
-    ("", ""),
     (
         "Mouse",
         "Click a row, tab or column title; scroll or pull the bar",
@@ -43,7 +41,7 @@ const HELP: &[(&str, &str)] = &[
 
 /// The lines for choices, above the empty line and the hint.
 fn sort_room(screen: Rect) -> usize {
-    (screen.height as usize).saturating_sub(4).max(1)
+    (screen.height as usize).saturating_sub(6).max(1)
 }
 
 /// The same, with the search line on top and two lines about sudo and UDP.
@@ -452,16 +450,26 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
     let width = width.min(screen.width.saturating_sub(2)).min(100);
     let wrapped: u16 = lines
         .iter()
-        .map(|l| (l.width() as u16).div_ceil(width.saturating_sub(4).max(1)).max(1))
+        .map(|l| (l.width() as u16).div_ceil(width.saturating_sub(6).max(1)).max(1))
         .sum();
-    let height = (wrapped + 2).min(screen.height);
+    // An empty row above and below the text, unless that would hide some of it.
+    let above = u16::from(wrapped + 4 <= screen.height);
+    let height = (wrapped + 2 + 2 * above).min(screen.height);
     let area = Rect {
         x: screen.x + (screen.width - width) / 2,
         y: screen.y + (screen.height - height) / 2,
         width,
         height,
     };
-    f.render_widget(Clear, area);
+    // The text behind the window does not touch its frame.
+    let around = Rect {
+        x: area.x.saturating_sub(1),
+        width: area.width + 2,
+        ..area
+    }
+    .intersection(screen);
+    f.render_widget(Clear, around);
+    f.buffer_mut().set_style(around, t.base());
     // A terminal-coloured background would let the screen shine through.
     let base = if t.frame.is_none() {
         t.base().bg(t.selected)
@@ -473,7 +481,14 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
     if let Some(Popup::Question { question, .. }) = &app.popup {
         look.border = asker_color(t, question.sudo);
     }
-    let inner = panel(f, &look, area, title(t, &name, String::new(), None), None);
+    panel(f, &look, area, title(t, &name, String::new(), None), None);
+    // As much room at the right as at the left.
+    let inner = Rect {
+        x: area.x + 3,
+        y: area.y + 1 + above,
+        width: area.width.saturating_sub(6),
+        height: area.height.saturating_sub(2 + 2 * above),
+    };
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     let list = match &app.popup {
         Some(Popup::Sort { choices, selected }) => Some((choices.len(), selected, sort_room(screen), 0)),
@@ -490,7 +505,7 @@ pub fn draw(f: &mut Frame, app: &App, screen: Rect) {
     };
     if let Some((count, selected, room, above)) = list {
         let track = Rect {
-            x: inner.right() + u16::from(t.frame.is_some()),
+            x: area.right() - 1,
             width: 1,
             y: inner.y + above,
             height: (room as u16).min(inner.height.saturating_sub(above)),

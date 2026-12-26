@@ -86,7 +86,7 @@ pub fn page(f: &mut Frame, app: &mut App, id: &AppId, area: Rect) {
         f.buffer_mut().set_line(body.x, y, &Line::from(spans), body.width);
     }
     let track = Rect {
-        x: inner.right() + u16::from(t.frame.is_some()),
+        x: inner.right() + 1,
         width: 1,
         ..body
     };

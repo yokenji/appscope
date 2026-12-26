@@ -23,10 +23,16 @@ use crate::format::{bytes, percent};
 use crate::remote::clean;
 use crate::theme::{Metric, Theme};
 use appscope_common::UdpCount;
-use widgets::{alarm, bar, cut, graph, panel, title};
+use widgets::{alarm, bar, cut, gap, graph, panel, text_inset, title};
 
 /// From this width the selected app is shown next to the list.
 const WIDE: u16 = 110;
+
+/// The empty edge around everything: the same at every size, so that nothing
+/// jumps while the window is resized. A row looks as large as two columns.
+const SIDE: u16 = 2;
+const ABOVE: u16 = 1;
+const BELOW: u16 = 1;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
@@ -35,7 +41,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.scroll_from_top();
     let area = f.area();
     f.buffer_mut().set_style(area, app.theme.base());
-    if area.width < 50 || area.height < 14 {
+    if area.width < 56 || area.height < 16 {
         f.buffer_mut().set_line(
             area.x,
             area.y,
@@ -44,6 +50,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         );
         return;
     }
+    let window = area;
+    let area = Rect {
+        x: window.x + SIDE,
+        y: window.y + ABOVE,
+        width: window.width - 2 * SIDE,
+        height: window.height - ABOVE - BELOW,
+    };
     let banner = banner(app);
     let [head, note, body, foot] = Layout::vertical([
         Constraint::Length(2),
@@ -55,8 +68,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     header(f, app, head);
     if let Some(text) = banner {
         let style = Style::new().fg(app.theme.warn);
-        f.buffer_mut()
-            .set_line(note.x, note.y, &Line::styled(text, style), note.width);
+        let from = text_inset(&app.theme);
+        f.buffer_mut().set_line(
+            note.x + from,
+            note.y,
+            &Line::styled(text, style),
+            note.width - 2 * from,
+        );
     }
     if app.detail.is_some() {
         detail::page(f, app, body);
@@ -69,16 +87,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.side_files = false;
         app.follow_selection();
         let picked = app.picked();
-        let top = if area.height >= 34 { 8 } else { 5 };
+        // Grows with the window, one row at a time.
+        let top = (body.height / 4).clamp(5, 8);
         let [graphs, rest] = Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(body);
         match &picked {
             Some(id) => app_dashboard(f, app, id, graphs),
             None => dashboard(f, app, graphs),
         }
         // Without a picked app the list gets all the room.
-        if area.width >= WIDE && picked.is_some() {
-            let [list, side] =
-                Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(rest);
+        if window.width >= WIDE && picked.is_some() {
+            let [list, side] = Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .spacing(gap(&app.theme))
+                .areas(rest);
             lists::draw(f, app, list);
             detail::side(f, app, side);
         } else {
@@ -87,7 +107,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     app.check_focus();
     footer(f, app, foot);
-    popup::draw(f, app, area);
+    popup::draw(f, app, window);
 }
 
 /// Why something is missing, where that matters.
@@ -97,12 +117,12 @@ fn banner(app: &App) -> Option<String> {
         None => app.view == View::Network,
     };
     match (&app.no_service, &app.server, &app.snapshot.udp) {
-        (Some(reason), Some(_), _) => Some(format!(" ! {reason}")),
+        (Some(reason), Some(_), _) => Some(format!("! {reason}")),
         (Some(reason), None, _) => Some(format!(
-            " ! Limited data: {reason}. No traffic per app and no history. See README.md"
+            "! Limited data: {reason}. No traffic per app and no history. See README.md"
         )),
         (None, Some(_), UdpCount::Failed(why)) if network => {
-            Some(format!(" ! UDP is not counted on this server: {}", clean(why)))
+            Some(format!("! UDP is not counted on this server: {}", clean(why)))
         }
         _ => None,
     }
@@ -112,16 +132,17 @@ fn banner(app: &App) -> Option<String> {
 fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme.clone();
     let buf = f.buffer_mut();
-    let mut line = vec![Span::raw(" "), Span::styled("AppScope", t.strong())];
+    let from = text_inset(&t);
+    let mut line = vec![Span::styled("AppScope", t.strong())];
     if let Some(server) = &app.server {
         let sudo = if server.rights.sudo { " sudo" } else { "" };
         let name = widgets::cut(&server.label(), (area.width as usize).saturating_sub(28));
         let style = Style::new().fg(t.accent).add_modifier(Modifier::BOLD);
         line.push(Span::styled(format!(" @ {name}{sudo}"), style));
     }
-    buf.set_line(area.x, area.y, &Line::from(line), area.width);
+    buf.set_line(area.x + from, area.y, &Line::from(line), area.width - from);
     let warn = Style::new().fg(t.warn).add_modifier(Modifier::BOLD);
-    let mut right = area.right().saturating_sub(1);
+    let mut right = area.right() - from;
     if app.paused {
         right = right.saturating_sub(6);
         buf.set_string(right, area.y, "PAUSED", warn);
@@ -141,7 +162,8 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         height: 1,
         ..area
     };
-    let mut x = area.x;
+    // The colour of a chosen tab is one wider than its text.
+    let mut x = area.x + from - 1;
     let tab = |on: bool| {
         if on {
             Style::new()
@@ -165,18 +187,32 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         app.hits.push((Rect::new(x, area.y, w, 1), Hit::View(v)));
         x += w;
     }
-    let width: u16 = Range::ALL.iter().map(|r| r.label().len() as u16 + 2).sum();
-    let mut right = area.right().saturating_sub(width + 1);
+    let label = |r: Range| match r {
+        Range::Week => "7d",
+        Range::Month => "30d",
+        r => r.label(),
+    };
+    let width: u16 = Range::ALL.iter().map(|r| label(*r).len() as u16 + 2).sum();
+    let mut right = (area.right() + 1 - from).saturating_sub(width);
     // A server keeps no history, so there is nothing to choose.
     if right > x && app.server.is_none() && !app.on_servers() {
         for r in Range::ALL {
-            let text = format!(" {} ", r.label());
+            let text = format!(" {} ", label(r));
             let w = text.len() as u16;
             buf.set_string(right, area.y, &text, tab(app.range == r));
             app.hits.push((Rect::new(right, area.y, w, 1), Hit::Range(r)));
             right += w;
         }
     }
+}
+
+/// Four boxes of the same width; the last one takes what is left over.
+fn four(t: &Theme, area: Rect) -> [Rect; 4] {
+    let each = (area.width - 3 * gap(t)) / 4;
+    let [a, b, c] = [Constraint::Length(each); 3];
+    Layout::horizontal([a, b, c, Constraint::Min(0)])
+        .spacing(gap(t))
+        .areas(area)
 }
 
 /// Without decimals, to fit a narrow panel.
@@ -191,7 +227,7 @@ fn whole(n: u64) -> String {
 fn dashboard(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let s = &app.snapshot.system;
-    let areas: [Rect; 4] = Layout::horizontal([Constraint::Fill(1); 4]).areas(area);
+    let areas = four(t, area);
 
     let share = f64::from(s.cpu) / 100.0;
     let heading = title(
@@ -299,7 +335,7 @@ fn dashboard(f: &mut Frame, app: &App, area: Rect) {
 fn app_dashboard(f: &mut Frame, app: &App, id: &AppId, area: Rect) {
     let t = &app.theme;
     let s = &app.snapshot.system;
-    let areas: [Rect; 4] = Layout::horizontal([Constraint::Fill(1); 4]).areas(area);
+    let areas = four(t, area);
     let empty = Series::default();
     let series = app.series.get(id).unwrap_or(&empty);
     let live = app.live_app(id);
@@ -416,11 +452,23 @@ fn two_graphs(
     }
 }
 
+/// What to leave out first when the line with keys is too long. The other keys
+/// always stay, such as `?`, which shows them all.
+const LEAVE_OUT: [&str; 22] = [
+    "a", "T", "→", "l", "f", "b", "t", "s", "c", "o", "Space", "End", "← →", "→ ←", "k", "/", "-", "+",
+    "1-6 Tab", "↑↓", "Enter", "Esc",
+];
+
 fn footer(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
+    let area = Rect {
+        x: area.x + text_inset(t),
+        width: area.width - 2 * text_inset(t),
+        ..area
+    };
     let line = if app.searching {
         Line::from(vec![
-            Span::styled(" / ", t.strong()),
+            Span::styled("/ ", t.strong()),
             Span::raw(app.searched().to_owned()),
             Span::styled("▏", Style::new().fg(t.accent)),
             Span::styled(
@@ -437,7 +485,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     } else if let Some((text, bad, _)) = &app.toast {
         let color = if *bad { t.critical } else { t.accent };
         Line::styled(
-            format!(" {}{text}", if *bad { "! " } else { "" }),
+            format!("{}{text}", if *bad { "! " } else { "" }),
             Style::new().fg(color),
         )
     } else {
@@ -523,24 +571,33 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 ),
             ]
         };
-        let mut spans = vec![Span::raw(" ")];
-        for (key, what) in keys.iter().filter(|(key, _)| match *key {
+        let useful = keys.iter().filter(|(key, _)| match *key {
             "Esc" => app.focus.is_some() || app.detail.is_some() || app.selected_key.is_some(),
             "b" => boxes,
             "o" => app.view == View::Network,
-            "→" => app.view == View::Apps && area.width >= 120,
-            "f" => area.width >= 120 && !server,
-            "k" | "t" => !server,
-            "T" => area.width >= 100,
-            "l" => area.width >= 120,
-            "a" => area.width >= 140,
-            "End" => area.width >= 100,
+            "→" => app.view == View::Apps,
+            "f" | "k" | "t" => !server,
             "← →" => app
                 .logs
                 .as_ref()
                 .is_some_and(|l| l.sources.as_ref().is_some_and(|s| s.len() > 1)),
             _ => true,
-        }) {
+        });
+        let mut keys: Vec<_> = useful.collect();
+        // Two spaces between them, and none after the last one.
+        let long = |keys: &[&(&str, &str)]| {
+            let each = keys
+                .iter()
+                .map(|(k, what)| Span::raw(*k).width() + what.len() + 3);
+            each.sum::<usize>() > area.width as usize + 2
+        };
+        for less in LEAVE_OUT {
+            if long(&keys) {
+                keys.retain(|(key, _)| *key != less);
+            }
+        }
+        let mut spans = Vec::new();
+        for (key, what) in keys {
             spans.push(Span::styled(*key, t.strong()));
             spans.push(Span::styled(format!(" {what}  "), t.dimmed()));
         }
@@ -675,7 +732,7 @@ mod tests {
         a.zone = jiff::tz::TimeZone::UTC;
         a.told = told();
         let text = render(&mut a, 120, 34);
-        assert!(text.lines().next().unwrap().contains("! 1 alert: a"));
+        assert!(text.lines().nth(1).unwrap().contains("! 1 alert: a"));
         assert!(matches!(
             a.key(KeyEvent::from(KeyCode::Char('a'))),
             Effect::ShowAlerts
@@ -1488,6 +1545,75 @@ mod tests {
         };
         assert!(matches!(a.mouse(click), Effect::None));
         assert!(matches!(a.mouse(click), Effect::Connect(Some(_))));
+    }
+
+    /// The lines of the screen without the quotes around them.
+    fn lines(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let screen = render(app, w, h);
+        screen.lines().map(|l| l[1..l.len() - 1].to_owned()).collect()
+    }
+
+    #[test]
+    fn the_edge_is_the_same_at_every_size() {
+        for theme in ThemeName::ALL {
+            for keys in ["", "/chrome\n", "/chrome\n\n", "2", "4", "5"] {
+                let mut a = app(theme);
+                press(&mut a, keys);
+                for (w, h) in (56..180).step_by(7).zip((16..70).step_by(3)) {
+                    let all = lines(&mut a, w, h);
+                    let at = format!("{w}x{h} {keys} {}", theme.key());
+                    let start = |l: &String| l.chars().take_while(|c| *c == ' ').count();
+                    let end = |l: &String| l.chars().rev().take_while(|c| *c == ' ').count();
+                    // Without a frame the text is the first thing.
+                    let side = (SIDE + 1 - gap(&a.theme)) as usize;
+                    assert_eq!(all.iter().map(start).min(), Some(side), "{at}");
+                    assert!(all.iter().map(end).min().unwrap() >= SIDE as usize, "{at}");
+                    let used = |l: &String| !l.trim().is_empty();
+                    assert_eq!(all.iter().position(used), Some(ABOVE as usize), "{at}");
+                    let keys_at = (h - 1 - BELOW) as usize;
+                    assert_eq!(all.iter().rposition(used), Some(keys_at), "{at}");
+                    // The boxes touch the menu above and the keys below alike.
+                    // An open app has its own tabs, and graphs that need room.
+                    let open = a.detail.is_some();
+                    if a.theme.frame.is_some() && (!open || h >= 31) {
+                        let first = |y: usize| all[y].trim().chars().next();
+                        let menu = ABOVE as usize + 1 + usize::from(open);
+                        assert_eq!(first(menu + 1), Some('╭'), "{at}");
+                        assert_eq!(first(keys_at - 1), Some('╰'), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_at_the_bottom_are_complete_or_left_out() {
+        let whole = ["help", "quit", "back", "back to the list", "back to this PC"];
+        for keys in [
+            "",
+            "2",
+            "3",
+            "4",
+            "5",
+            "/chrome\n",
+            "/chrome\n\n",
+            "/chrome\n\n4",
+            "l",
+        ] {
+            for server in [false, true] {
+                let mut a = app(ThemeName::ModernDark);
+                if server {
+                    a.watch_server(Server::new("web", "", "").unwrap());
+                }
+                press(&mut a, keys);
+                for w in (56..220).step_by(3) {
+                    let all = lines(&mut a, w, 24);
+                    let foot = all.iter().rfind(|l| !l.trim().is_empty()).unwrap().trim();
+                    assert!(foot.contains("? help"), "{w} {keys}: {foot}");
+                    assert!(whole.iter().any(|end| foot.ends_with(end)), "{w} {keys}: {foot}");
+                }
+            }
+        }
     }
 
     #[test]

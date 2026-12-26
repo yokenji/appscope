@@ -13,6 +13,18 @@ use crate::app::{App, Bar, Hit};
 use crate::sort::{Col, List};
 use crate::theme::{Metric, Theme};
 
+/// From the edge of a box to its text. The lines outside the boxes use it too,
+/// so that all text starts below each other.
+pub fn text_inset(t: &Theme) -> u16 {
+    if t.frame.is_some() { 2 } else { 1 }
+}
+
+/// The room between boxes next to each other. Without frames their titles keep
+/// them apart.
+pub fn gap(t: &Theme) -> u16 {
+    u16::from(t.frame.is_some())
+}
+
 /// Draws a titled panel and returns the room inside it.
 pub fn panel(f: &mut Frame, t: &Theme, area: Rect, title: Line<'static>, m: Option<Metric>) -> Rect {
     if area.height < 2 || area.width < 4 {
@@ -40,8 +52,9 @@ pub fn panel(f: &mut Frame, t: &Theme, area: Rect, title: Line<'static>, m: Opti
         Rect {
             x: area.x + 1,
             y: area.y + 1,
-            width: area.width - 2,
-            height: area.height - 1,
+            // The last column is for a scrollbar, with a space before it.
+            width: area.width - 3,
+            height: area.height - 2,
         }
     }
 }
@@ -49,14 +62,15 @@ pub fn panel(f: &mut Frame, t: &Theme, area: Rect, title: Line<'static>, m: Opti
 /// `Title 12%`, with the number in the colour of its metric.
 pub fn title(t: &Theme, name: &str, value: String, m: Option<Metric>) -> Line<'static> {
     let color = m.map_or(t.text, |m| t.metric(m));
-    Line::from(vec![
-        Span::styled(
-            name.to_owned(),
-            Style::new().fg(t.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(value, Style::new().fg(color)),
-    ])
+    let mut line = Line::styled(
+        name.to_owned(),
+        Style::new().fg(t.text).add_modifier(Modifier::BOLD),
+    );
+    if !value.is_empty() {
+        line.push_span(Span::raw(" "));
+        line.push_span(Span::styled(value, Style::new().fg(color)));
+    }
+    line
 }
 
 /// A filled graph in braille dots, newest value at the right.
@@ -129,6 +143,12 @@ pub fn alarm(share: f64) -> &'static str {
     if share >= 0.9 { " !" } else { "" }
 }
 
+/// The same in a table, where the digits stay below each other.
+/// Its column gets two spaces behind the title.
+pub fn alarm_cell(share: f64) -> &'static str {
+    if share >= 0.9 { " !" } else { "  " }
+}
+
 pub struct Column {
     pub title: String,
     /// 0 takes the room that is left.
@@ -163,7 +183,9 @@ pub fn sortable(app: &App, list: List, columns: Vec<(Column, Col)>) -> Vec<(Colu
             }
             let sign = app.sorting.mark(list, col);
             if !marked && !sign.is_empty() {
-                c.title.push_str(sign);
+                // Above the digits, and not above the room for a warning.
+                let end = c.title.trim_end().len();
+                c.title.insert_str(end, sign);
                 marked = true;
             }
         }
@@ -194,7 +216,7 @@ pub fn sort_table(
     let drawn = table(f.buffer_mut(), &app.theme, area, &columns, rows, selected, offset);
     let track = Rect {
         // On the frame, so that the table keeps its full width.
-        x: area.right() + u16::from(app.theme.frame.is_some()),
+        x: area.right() + 1,
         y: area.y + 1,
         width: 1,
         height: area.height.saturating_sub(1),

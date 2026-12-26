@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::widgets::{
-    alarm, bar, column, cut, panel, scroll_table, sort_table, sortable, text_column, title,
+    alarm_cell, bar, column, cut, panel, scroll_table, sort_table, sortable, text_column, title,
 };
 use crate::app::{App, Entry, Hit, Range, View, count};
 use crate::format::{bytes, duration, percent, port_name, rate};
@@ -99,7 +99,7 @@ fn apps(f: &mut Frame, app: &mut App, area: Rect) {
         if live {
             columns.push((text_column("", 8), Col::Cpu));
         }
-        columns.push((column("CPU", 8), Col::Cpu));
+        columns.push((column(if live { "CPU  " } else { "CPU" }, 8), Col::Cpu));
         columns.push((column("MEM", 6), Col::Memory));
         columns.push((column("↓", 7), Col::Down));
         if show_up {
@@ -137,7 +137,7 @@ fn apps(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     t.text
                 });
-                row.push(Line::styled(percent(e.cpu) + alarm(share), style));
+                row.push(Line::styled(percent(e.cpu) + alarm_cell(share), style));
             } else {
                 row.push(Line::raw(duration(e.cpu as u64)));
             }
@@ -201,7 +201,7 @@ fn apps(f: &mut Frame, app: &mut App, area: Rect) {
                 ])];
                 if live {
                     row.push(Line::from(bar(&t, f64::from(p.cpu) / 100.0, 8, Metric::Cpu)));
-                    row.push(Line::raw(percent(f64::from(p.cpu))));
+                    row.push(Line::raw(percent(f64::from(p.cpu)) + alarm_cell(0.0)));
                 } else {
                     row.push(Line::raw(""));
                 }
@@ -409,7 +409,7 @@ pub fn filesystems(f: &mut Frame, app: &mut App, area: Rect) {
             vec![
                 Line::raw(d.mount.clone()),
                 Line::from(bar(t, share, width as usize, Metric::Disk)),
-                Line::raw(format!("{:.0}%{}", share * 100.0, alarm(share))),
+                Line::raw(format!("{:.0}%{}", share * 100.0, alarm_cell(share))),
                 Line::raw(bytes(d.total.saturating_sub(d.used))),
             ]
         })
@@ -417,7 +417,7 @@ pub fn filesystems(f: &mut Frame, app: &mut App, area: Rect) {
     let columns = vec![
         (text_column("MOUNTED AT", 0), Col::Name),
         (text_column("", width), Col::Used),
-        (column("USED", 6), Col::Used),
+        (column("USED  ", 7), Col::Used),
         (column("FREE", 7), Col::Free),
     ];
     let columns = sortable(app, List::FileSystems, columns);

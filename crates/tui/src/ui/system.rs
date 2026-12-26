@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span};
 
 use super::detail::select_table;
 use super::lists::{filesystems, kind_name};
-use super::widgets::{alarm, bar, column, graph, panel, scroll_table, sortable, text_column, title};
+use super::widgets::{
+    alarm, alarm_cell, bar, column, gap, graph, panel, scroll_table, sortable, text_column, title,
+};
 use crate::app::App;
 use crate::format::{bytes, duration, percent, rate};
 use crate::sort::{Col, List};
@@ -18,7 +20,9 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme.clone();
     let system = app.snapshot.system.clone();
     let (t, s) = (&theme, &system);
-    let [left, right] = Layout::horizontal([Constraint::Fill(1); 2]).areas(area);
+    let [left, right] = Layout::horizontal([Constraint::Fill(1); 2])
+        .spacing(gap(t))
+        .areas(area);
     let cores = s.cores.len() as u16;
     let [cpu, mem, disks] = Layout::vertical([
         Constraint::Min(5),
@@ -110,13 +114,17 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
         title(t, "Disks", String::new(), None),
         Some(Metric::Disk),
     );
-    let columns = vec![
+    // The names matter more when there is little room.
+    let delay = inner.width >= 44;
+    let mut columns = vec![
         (text_column("DISK", 0), Col::Name),
         (column("READ/s", 8), Col::ReadNow),
         (column("WRITE/s", 8), Col::WrittenNow),
-        (column("BUSY", 7), Col::Busy),
-        (column("DELAY", 7), Col::Delay),
+        (column("BUSY  ", 8), Col::Busy),
     ];
+    if delay {
+        columns.push((column("DELAY", 7), Col::Delay));
+    }
     let columns = sortable(app, List::Disks, columns);
     let mut list = s.disks.clone();
     app.sorting.sort(List::Disks, &mut list, |col, d| match col {
@@ -130,13 +138,16 @@ pub fn page(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|d| {
             let busy = f64::from(d.busy);
-            vec![
+            let mut row = vec![
                 Line::raw(d.name.clone()),
                 Line::raw(rate(d.rate.read)),
                 Line::raw(rate(d.rate.written)),
-                Line::raw(percent(busy) + alarm(busy / 100.0)),
-                Line::raw(format!("{:.1}ms", d.wait_ms)),
-            ]
+                Line::raw(percent(busy) + alarm_cell(busy / 100.0)),
+            ];
+            if delay {
+                row.push(Line::raw(format!("{:.1}ms", d.wait_ms)));
+            }
+            row
         })
         .collect();
     scroll_table(f, app, List::Disks, inner, columns, &rows);
