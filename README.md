@@ -101,9 +101,21 @@ appscope --ssh user@server --sudo --udp   # and their UDP traffic
 - **Login:** AppScope uses the `ssh` on your PC, version 8.4 or newer, with your own keys and
   settings. Questions, such as a password, appear in a window. Passwords are not saved.
 - **On the server:** a small helper program runs while you watch. It deletes its own file when
-  it starts, only reads, and stops when you leave.
+  it starts, and stops when you leave. It changes nothing, unless you stop or restart something.
 - **Lost connection:** AppScope tries again for 30 seconds, but only if no password is needed.
   Otherwise you go back to your own PC.
+
+### Stop or restart something on a server
+
+Select a service or container and press `k`. The window shows the name of the server and asks
+first, with Restart already chosen.
+
+- **System services** need sudo. **Containers** need sudo, or a user who may use Docker.
+- After a stop, AppScope cannot start it again. Use Restart, or start it on the server yourself.
+- SSH, the network, VPNs and logins cannot be stopped or restarted, because you could lose the
+  way into the server.
+- Other programs on a server cannot be stopped.
+- If something stops again right after a restart, AppScope says so. Its logs are on tab `6`.
 
 ### Several servers at once
 
@@ -119,8 +131,8 @@ and busiest app. A `!` marks what is above 90%.
 The numbers are renewed every 5 seconds, and only while AppScope is open. There are no
 notifications about servers.
 
-On a server there is no history, file list, disk space per app or GPU, and you cannot stop
-apps. Very short TCP connections can be missed. The server needs an Intel or AMD processor.
+On a server there is no history, file list, disk space per app or GPU. Very short TCP
+connections can be missed. The server needs an Intel or AMD processor.
 
 ## Keys
 
@@ -217,6 +229,8 @@ AppScope has two parts:
   cannot stop anything and is not reachable over the network. It answers only root and the
   user who installed it. That user can then see the apps, commands and file names of all
   users of this PC.
+
+On a server, the helper can stop or restart a service or container, but only when you choose that.
 
 With alerts on, `appscope --alerts` also runs in the background, as you and not as root. It is
 a systemd user service, `appscope-alerts`, and looks at the last measurement every 10 seconds.

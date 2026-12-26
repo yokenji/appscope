@@ -8,6 +8,7 @@ use std::{fs, io, thread};
 use anyhow::{Context, Result, bail};
 use appscope_collector::identity::{self, MenuEntry};
 use appscope_collector::process;
+use appscope_common::manage::{Order, keeps_reachable};
 use appscope_common::{App, AppKind, Proc, Unit};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
@@ -50,6 +51,11 @@ pub enum Action {
     RestartApp {
         targets: Vec<Target>,
         entry: MenuEntry,
+    },
+    /// Never on this PC, and only while that server is on screen.
+    OnServer {
+        server: String,
+        order: Order,
     },
 }
 
@@ -121,7 +127,11 @@ pub fn choices(app: &App, process: Option<&Proc>, entry: Option<MenuEntry>) -> V
             action: signal(vec![p.into()]),
         });
     }
-    if let Some(unit) = &app.unit {
+    let me = rustix::process::geteuid().as_raw();
+    // Ours with the same name would be the wrong one.
+    let of_other =
+        matches!(app.unit, Some(Unit::User(_))) && app.processes.first().is_some_and(|p| p.uid != me);
+    if let Some(unit) = app.unit.as_ref().filter(|_| !of_other) {
         let what = match unit {
             Unit::Container(_) => "container",
             _ => "service",
@@ -155,6 +165,65 @@ pub fn choices(app: &App, process: Option<&Proc>, entry: Option<MenuEntry>) -> V
     out
 }
 
+/// What can be done on a server, or why nothing can. `user` gives the name of
+/// a user there.
+pub fn on_server(
+    server: &str,
+    app: &App,
+    root: bool,
+    user: impl Fn(u32) -> String,
+) -> Result<Vec<Choice>, String> {
+    let id = &app.id.id;
+    let Some(unit) = &app.unit else {
+        return Err("On a server only services and containers can be stopped".into());
+    };
+    // The unit is the one of the first process.
+    let uid = app.processes.first().map_or(0, |p| p.uid);
+    let what = match unit {
+        Unit::Container(_) => "container".to_owned(),
+        Unit::System(name) | Unit::User(name) => {
+            if keeps_reachable(name) {
+                return Err(format!(
+                    "{id} stays on: without it you could lose the way into the server"
+                ));
+            }
+            // Several users can have a service with the same name.
+            match unit {
+                Unit::User(_) => format!("service of {}", user(uid)),
+                _ => "system service".to_owned(),
+            }
+        }
+    };
+    if matches!(unit, Unit::System(_)) && !root {
+        return Err(format!("Connect with sudo to stop or restart {id}"));
+    }
+    let choice = |label, restart| Choice {
+        label,
+        action: Action::OnServer {
+            server: server.to_owned(),
+            order: Order {
+                unit: unit.clone(),
+                uid,
+                restart,
+            },
+        },
+    };
+    Ok(vec![
+        choice(format!("Stop the {what}"), false),
+        choice(format!("Restart the {what}"), true),
+    ])
+}
+
+/// A reason to think twice about it on a server.
+pub fn server_warning(app: &App) -> &'static str {
+    match app.id.id.as_str() {
+        "docker" | "containerd" => {
+            "This is on the server, and stops or disrupts all its containers. AppScope cannot start it again."
+        }
+        _ => "This is on the server, not on this PC. After a stop, AppScope cannot start it again.",
+    }
+}
+
 /// A reason to think twice.
 pub fn warning(app: &App) -> Option<&'static str> {
     let id = app.id.id.as_str();
@@ -185,7 +254,11 @@ pub fn warning(app: &App) -> Option<&'static str> {
 
 impl Action {
     pub fn is_restart(&self) -> bool {
-        matches!(self, Self::RestartUnit(_) | Self::RestartApp { .. })
+        match self {
+            Self::RestartUnit(_) | Self::RestartApp { .. } => true,
+            Self::OnServer { order, .. } => order.restart,
+            Self::Signal { .. } | Self::StopUnit(_) => false,
+        }
     }
 
     /// Whether it needs the terminal for sudo's password question.
@@ -193,7 +266,7 @@ impl Action {
         let me = rustix::process::geteuid().as_raw();
         match self {
             _ if me == 0 => false,
-            Self::RestartApp { .. } => false,
+            Self::RestartApp { .. } | Self::OnServer { .. } => false,
             Self::Signal { targets, .. } => targets.iter().any(|t| t.uid != me),
             Self::StopUnit(unit) | Self::RestartUnit(unit) => matches!(unit, Unit::System(_)),
         }
@@ -205,6 +278,7 @@ impl Action {
             Self::StopUnit(unit) => self.manage(unit, "stop"),
             Self::RestartUnit(unit) => self.manage(unit, "restart"),
             Self::RestartApp { targets, entry } => restart_app(targets, entry),
+            Self::OnServer { server, .. } => bail!("{server} is not on screen any more"),
         }
     }
 

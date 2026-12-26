@@ -41,31 +41,70 @@ pub fn look() -> Option<Found> {
 }
 
 fn ask(path: &str) -> io::Result<UnixStream> {
+    send("GET", path)
+}
+
+fn send(method: &str, path: &str) -> io::Result<UnixStream> {
     let mut s = UnixStream::connect(SOCKET)?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     // HTTP/1.0 keeps the answer free of chunked encoding.
-    write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    )?;
     Ok(s)
 }
 
-/// Follows the log of a container, from its last lines on. Also tells whether
-/// the container has a terminal, because then the log comes in another form.
-pub fn logs(id: &str, last: usize) -> io::Result<(bool, BufReader<UnixStream>)> {
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-    {
+/// An ID becomes part of the address, so it may hold nothing special.
+fn check(id: &str) -> io::Result<()> {
+    let fine = |b: u8| b.is_ascii_alphanumeric() || b"_.-".contains(&b);
+    if id.is_empty() || id.starts_with('.') || !id.bytes().all(fine) {
         return Err(io::Error::other("the container has an unknown name"));
     }
-    let why = |e: io::Error| match e.kind() {
+    Ok(())
+}
+
+fn why(e: io::Error) -> io::Error {
+    match e.kind() {
         io::ErrorKind::PermissionDenied => io::Error::other("you are not allowed to ask Docker"),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             io::Error::other("Docker is not running")
         }
         _ => e,
+    }
+}
+
+/// Asks Docker to `stop` or `restart` a container, and waits for that.
+pub fn manage(id: &str, verb: &str) -> io::Result<()> {
+    check(id)?;
+    let stream = send("POST", &format!("/containers/{id}/{verb}")).map_err(why)?;
+    // It gets time to close, as long as its owner chose.
+    stream.set_read_timeout(None)?;
+    open(stream).map(drop)
+}
+
+/// Whether a container ended with an error, or keeps doing so.
+pub fn failed(id: &str) -> bool {
+    let state = || -> io::Result<serde_json::Value> {
+        check(id)?;
+        let mut text = String::new();
+        open(ask(&format!("/containers/{id}/json"))?)?
+            .take(16 << 20)
+            .read_to_string(&mut text)?;
+        serde_json::from_str(&text).map_err(io::Error::other)
     };
+    // One that removes itself is gone by now.
+    state().is_ok_and(|c| {
+        let s = &c["State"];
+        s["Restarting"] == true || (s["Running"] == false && s["ExitCode"] != 0)
+    })
+}
+
+/// Follows the log of a container, from its last lines on. Also tells whether
+/// the container has a terminal, because then the log comes in another form.
+pub fn logs(id: &str, last: usize) -> io::Result<(bool, BufReader<UnixStream>)> {
+    check(id)?;
     let mut about = open(ask(&format!("/containers/{id}/json")).map_err(why)?)?;
     let mut text = String::new();
     about.by_ref().take(16 << 20).read_to_string(&mut text)?;
@@ -82,7 +121,8 @@ fn open(stream: UnixStream) -> io::Result<BufReader<UnixStream>> {
     let mut input = BufReader::new(stream);
     let mut line = String::new();
     input.by_ref().take(8192).read_line(&mut line)?;
-    let good = line.split_whitespace().nth(1) == Some("200");
+    // 304: it was stopped already.
+    let good = matches!(line.split_whitespace().nth(1), Some("200" | "204" | "304"));
     while line.trim_end() != "" {
         line.clear();
         input.by_ref().take(8192).read_line(&mut line)?;

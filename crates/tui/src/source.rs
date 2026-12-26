@@ -66,7 +66,8 @@ pub enum Update {
     Log(AppId, Box<(Reading, LogUpdate)>),
     Space(AppId, Vec<Item>),
     Killed(kill::Action, Result<(), String>),
-    Users(Vec<(u32, String)>),
+    /// The names on a server, and as which user the helper runs there.
+    Users(Vec<(u32, String)>, u32),
     /// The connection to the server is over, and why.
     Ended(String),
 }
@@ -325,6 +326,8 @@ fn follow_remote(
     let mut retry = Instant::now();
     let mut wanted = Wanted::default();
     let mut logs_found = LogsFound::default();
+    // What the server is stopping or restarting.
+    let mut job: Option<kill::Action> = None;
     let mut next = Instant::now();
     loop {
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -338,15 +341,22 @@ fn follow_remote(
             }
             Ok(Command::Measure(_)) => continue,
             Ok(Command::Kill(action)) => {
-                let no = "not possible on a server".to_owned();
-                updates.send(Update::Killed(action, Err(no)))?;
+                let started = match link {
+                    _ if job.is_some() => Err("something else is still stopping or restarting".into()),
+                    Some(l) if greeted => manage(l, server, &action),
+                    _ => Err("there is no connection, so nothing was done".into()),
+                };
+                match started {
+                    Ok(()) => job = Some(action),
+                    Err(e) => updates.send(Update::Killed(action, Err(e)))?,
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => next = Instant::now() + EVERY,
         }
         if let Some(l) = link {
-            match poll_remote(l, &mut greeted, &wanted, &mut logs_found) {
+            match poll_remote(l, &mut greeted, &wanted, &mut logs_found, &mut job) {
                 Ok(list) => {
                     for update in list {
                         updates.send(update)?;
@@ -354,6 +364,9 @@ fn follow_remote(
                 }
                 Err(_) => {
                     (*link, greeted) = (None, false);
+                    if let Some(action) = job.take() {
+                        updates.send(Update::Killed(action, Err(UNKNOWN.into())))?;
+                    }
                     lost = Instant::now();
                     retry = lost + EVERY * 2;
                     let text = format!("Lost the connection to {}, trying again…", server.label());
@@ -380,11 +393,32 @@ fn follow_remote(
     }
 }
 
+const UNKNOWN: &str = "the connection was lost, so check whether it happened";
+
+/// Starts it on the server that the user saw in the question, and on no other.
+fn manage(link: &mut remote::Link, server: &Server, action: &kill::Action) -> Result<(), String> {
+    let order = match action {
+        kill::Action::OnServer { server: asked, order } if *asked == server.label() => order,
+        _ => return Err("that is not on this server".into()),
+    };
+    let mut client = Client {
+        input: &mut link.input,
+        output: &mut link.output,
+    };
+    match client.ask(&Request::Manage(order.clone())) {
+        Ok(Response::Managed(_)) => Ok(()),
+        Ok(Response::Error(e)) => Err(e),
+        Ok(_) => Err("unexpected answer".into()),
+        Err(_) => Err(UNKNOWN.into()),
+    }
+}
+
 fn poll_remote(
     link: &mut remote::Link,
     greeted: &mut bool,
     wanted: &Wanted,
     logs_found: &mut LogsFound,
+    job: &mut Option<kill::Action>,
 ) -> Result<Vec<Update>> {
     let mut client = Client {
         input: &mut link.input,
@@ -395,13 +429,19 @@ fn poll_remote(
         if !client.hello()? {
             bail!(OTHER_VERSION);
         }
-        if let Response::Users(u) = client.ask(&Request::Users)? {
-            out.push(Update::Users(u));
+        if let Response::Users(u, me) = client.ask(&Request::Users)? {
+            out.push(Update::Users(u, me));
         }
         *greeted = true;
     }
     if let Response::Snapshot(s) = client.ask(&Request::Snapshot)? {
         out.push(Update::Snapshot(s));
+    }
+    if job.is_some()
+        && let Response::Managed(Some(result)) = client.ask(&Request::Managed)?
+        && let Some(action) = job.take()
+    {
+        out.push(Update::Killed(action, result));
     }
     if let Some(target) = logs_found.due(wanted)
         && let Response::Logs(found) = client.ask(&Request::FindLogs(target.clone()))?

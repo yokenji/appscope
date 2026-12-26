@@ -576,7 +576,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             "b" => boxes,
             "o" => app.view == View::Network,
             "→" => app.view == View::Apps,
-            "f" | "k" | "t" => !server,
+            "f" | "t" => !server,
             "← →" => app
                 .logs
                 .as_ref()
@@ -1246,7 +1246,7 @@ mod tests {
         a.gpus.clear();
         a.today.clear();
         a.watch_server(Server::new("me@web", "", "").unwrap());
-        a.update(Update::Users(vec![(1000, "admin".into())]));
+        a.update(Update::Users(vec![(1000, "admin".into())], 1000));
         let other = a.snapshot.apps[0].id.clone();
         a.snapshot.apps[0].net_known = false;
         a.snapshot.apps[0].links.clear();
@@ -1263,9 +1263,10 @@ mod tests {
         let counted = render(&mut a, 120, 30);
         assert!(!counted.contains("TCP only") && !counted.contains("not counted"));
         press(&mut a, "1");
-        // Stopping would hit a process of this PC with the same number.
+        // A program without a service would be a process of this PC here.
         press(&mut a, "k");
         assert!(a.popup.is_none());
+        assert!(render(&mut a, 120, 30).contains("only services and containers"));
         press(&mut a, "t");
         assert_eq!(a.range, Range::Live);
         a.detail = Some((other, Tab::Network));
@@ -1279,6 +1280,51 @@ mod tests {
         let asked = a.take_commands();
         let measures = |c: &crate::source::Command| matches!(c, crate::source::Command::Measure(_));
         assert!(!asked.iter().any(measures));
+    }
+
+    #[test]
+    fn stops_and_restarts_on_the_server_that_is_on_screen() {
+        use appscope_common::{AppKind, Unit};
+
+        use crate::{kill, source::Command};
+        let open = |id: &str, me: u32| {
+            let mut a = app(ThemeName::ModernDark);
+            a.watch_server(Server::new("me@web", "", "").unwrap());
+            a.update(Update::Users(Vec::new(), me));
+            a.snapshot.apps[0].id.id = id.into();
+            a.snapshot.apps[0].id.kind = AppKind::Service;
+            a.snapshot.apps[0].unit = Some(Unit::System(format!("{id}.service")));
+            a.detail = Some((a.snapshot.apps[0].id.clone(), Tab::Overview));
+            a.take_commands();
+            press(&mut a, "k");
+            a
+        };
+        let mut a = open("nginx", 0);
+        insta::assert_snapshot!("restart-on-server", render(&mut a, 100, 30));
+        assert!(render(&mut a, 80, 24).contains("Restart the system service"));
+        // Restart is chosen first, and nothing asks for the password of this PC.
+        assert!(matches!(a.key(KeyCode::Enter.into()), Effect::None));
+        let asked = a.take_commands();
+        let Some(Command::Kill(action)) = asked.iter().find(|c| matches!(c, Command::Kill(_))) else {
+            panic!("nothing was asked");
+        };
+        let kill::Action::OnServer { server, order } = action else {
+            panic!("this would happen on this PC");
+        };
+        assert_eq!((server.as_str(), order.restart), ("me@web", true));
+        // It never does anything on this PC, whatever happens around it.
+        assert!(action.run().is_err() && !action.needs_sudo());
+
+        let mut a = open("nginx", 1000);
+        assert!(a.popup.is_none() && render(&mut a, 120, 30).contains("Connect with sudo"));
+        // Several users can have a service with the same name.
+        a.snapshot.apps[0].unit = Some(Unit::User("nginx.service".into()));
+        a.snapshot.apps[0].processes[0].uid = 1001;
+        a.update(Update::Users(vec![(1001, "bob".into())], 0));
+        press(&mut a, "k");
+        assert!(render(&mut a, 120, 30).contains("Restart the service of bob"));
+        let mut a = open("ssh", 0);
+        assert!(a.popup.is_none() && render(&mut a, 120, 30).contains("ssh stays on"));
     }
 
     #[test]

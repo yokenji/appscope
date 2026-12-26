@@ -7,11 +7,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::logs::{LogSource, LogTarget, LogUpdate, OpenLog};
+use crate::manage::Order;
 use crate::{AppId, DiskIo, Proto, Scope, Snapshot, Traffic};
 
 pub const SOCKET: &str = "/run/appscope/appscope.sock";
 /// Increase on every change to the messages or shared types.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// The line after which the helper on a server speaks this protocol.
 pub const READY: &str = "APPSCOPE-READY";
 const MAX_MESSAGE: u32 = 64 << 20;
@@ -52,6 +53,11 @@ pub enum Request {
         source: LogSource,
         round: u32,
     },
+    /// Stop or restart something on a server. Only started here, because it can
+    /// take minutes.
+    Manage(Order),
+    /// Whether that is done.
+    Managed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,10 +73,13 @@ pub enum Response {
     },
     Files(Vec<FileUse>),
     Error(String),
-    Users(Vec<(u32, String)>),
+    /// The names, and as which user the helper runs.
+    Users(Vec<(u32, String)>, u32),
     OpenLogs(Vec<OpenLog>),
     Logs(Vec<LogSource>),
     Log(LogUpdate),
+    /// `None` while it is still busy.
+    Managed(Option<Result<(), String>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

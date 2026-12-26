@@ -1,17 +1,19 @@
 //! Runs on a server for as long as someone watches it over SSH. Its file is
-//! removed as soon as it has started, it only reads, and it opens no port.
+//! removed as soon as it has started, and it opens no port. It changes nothing,
+//! except for a service or container that its user chose to stop or restart.
 
 mod udp;
 
 use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fs, process, thread};
 
-use appscope_collector::logs;
 use appscope_collector::sampler::Sampler;
 use appscope_collector::sockets::Sockets;
+use appscope_collector::{logs, manage};
 use appscope_common::Snapshot;
 use appscope_common::protocol::{self, READY, Request, Response};
 
@@ -33,8 +35,13 @@ fn main() {
         ["--serve", dir, options @ ..] => {
             // A running program does not need its file any more.
             remove(&PathBuf::from(dir));
+            let mut job = None;
             // An error means that the other side left.
-            let _ = serve(options.contains(&"udp"));
+            let _ = serve(options.contains(&"udp"), &mut job);
+            // What was started must not stay half done.
+            if let Some(job) = job {
+                let _ = job.join();
+            }
         }
         _ => {
             eprintln!("AppScope starts this by itself, see: appscope --ssh");
@@ -53,7 +60,9 @@ fn remove(dir: &std::path::Path) {
     }
 }
 
-fn serve(udp: bool) -> io::Result<()> {
+type Job = JoinHandle<Result<(), String>>;
+
+fn serve(udp: bool, job: &mut Option<Job>) -> io::Result<()> {
     static ASKED: AtomicU64 = AtomicU64::new(0);
     let start = Instant::now();
     thread::spawn(move || {
@@ -99,7 +108,10 @@ fn serve(udp: bool) -> io::Result<()> {
                 last = Some(snapshot.clone());
                 Response::Snapshot(Box::new(snapshot.1))
             }
-            Request::Users => Response::Users(appscope_collector::users()),
+            Request::Users => {
+                let me = rustix::process::geteuid().as_raw();
+                Response::Users(appscope_collector::users(), me)
+            }
             Request::FindLogs(target) => {
                 let open = logs::open_logs(&target.pids);
                 Response::Logs(logs::find(&target, open))
@@ -108,6 +120,18 @@ fn serve(udp: bool) -> io::Result<()> {
                 log_asked = Instant::now();
                 Response::Log(log.read(&source, round))
             }
+            Request::Manage(_) if job.as_ref().is_some_and(|j| !j.is_finished()) => {
+                Response::Error("something else is still stopping or restarting".into())
+            }
+            Request::Manage(order) => {
+                *job = Some(thread::spawn(move || manage::run(&order)));
+                Response::Managed(None)
+            }
+            Request::Managed => Response::Managed(match job.take_if(|j| j.is_finished()) {
+                Some(done) => Some(done.join().unwrap_or_else(|_| Err("the helper failed".into()))),
+                None if job.is_some() => None,
+                None => Some(Err("nothing was asked".into())),
+            }),
             _ => Response::Error("not available for a server".into()),
         };
         protocol::write(&mut output, &answer)?;

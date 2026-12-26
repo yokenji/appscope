@@ -321,6 +321,8 @@ pub struct App {
     pub no_service: Option<String>,
     /// The server on screen; `None` is this PC.
     pub server: Option<Server>,
+    /// The helper on that server runs as root.
+    server_root: bool,
     /// Servers to choose from, and whether they were used before.
     pub servers: Vec<(Server, bool)>,
     /// The server that was watched before, to go back to it easily.
@@ -449,6 +451,7 @@ impl App {
             measuring: None,
             no_service: None,
             server: None,
+            server_root: false,
             servers: Vec::new(),
             previous: None,
             fleet: Vec::new(),
@@ -563,7 +566,10 @@ impl App {
             }
             Update::Killed(action, result) => self.killed(action, result),
             Update::Ended(why) => self.ended = Some(why),
-            Update::Users(list) => self.users = list.into_iter().collect(),
+            Update::Users(list, me) => {
+                self.users = list.into_iter().collect();
+                self.server_root = me == 0;
+            }
         }
     }
 
@@ -1995,10 +2001,6 @@ impl App {
     }
 
     fn ask_kill(&mut self) {
-        if self.server.is_some() {
-            self.say("Stopping apps on a server is not possible yet".into(), true);
-            return;
-        }
         let (id, pid) = match (&self.detail, self.current()) {
             // The process may belong to another app that this one started.
             (Some((_, Tab::Processes)), _) if self.proc_selected.is_some() => {
@@ -2024,6 +2026,21 @@ impl App {
             self.say(format!("{} is not running", id.id), true);
             return;
         };
+        if let Some(server) = self.server.as_ref().map(Server::label) {
+            match kill::on_server(&server, app, self.server_root, |uid| self.user(uid)) {
+                Ok(choices) => {
+                    self.popup = Some(Popup::Kill {
+                        title: format!("Stop or restart {} on {server}?", id.id),
+                        warning: Some(kill::server_warning(app)),
+                        choices,
+                        // The safer one of the two.
+                        selected: 1,
+                    })
+                }
+                Err(why) => self.say(why, true),
+            }
+            return;
+        }
         let process = pid.and_then(|pid| app.processes.iter().find(|p| p.pid == pid));
         let choices = kill::choices(app, process, kill::menu_entry(app));
         if choices.is_empty() {

@@ -314,6 +314,7 @@ fn side_space(f: &mut Frame, app: &App, id: &AppId, area: Rect) {
                 .collect();
             (bytes(items.iter().map(|i| i.bytes).sum()), parts.join("   "))
         }
+        None if app.server.is_some() => (String::new(), "Not available for a server yet".into()),
         None => (String::new(), "Measuring…".into()),
     };
     let heading = title(t, "Disk space", total, Some(Metric::Disk));
@@ -580,6 +581,7 @@ fn overview(f: &mut Frame, app: &App, id: &AppId, live: Option<&Live>, area: Rec
     }
     let space = match app.space.get(id) {
         Some((_, items)) => bytes(items.iter().map(|i| i.bytes).sum()),
+        None if app.server.is_some() => "not available for a server yet".into(),
         None if live.is_some() => "measuring…".into(),
         None => "known only while it runs".into(),
     };
