@@ -1,12 +1,18 @@
-//! Stopping things, always after the user confirmed it.
+//! Stopping and restarting things, always after the user confirmed it.
 
-use std::io;
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
+use std::{fs, io, thread};
 
 use anyhow::{Context, Result, bail};
+use appscope_collector::identity::{self, MenuEntry};
 use appscope_collector::process;
 use appscope_common::{App, AppKind, Proc, Unit};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+/// How long an app may take to close before it is started again.
+const CLOSING: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
@@ -34,8 +40,17 @@ impl Target {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Signal { targets: Vec<Target>, force: bool },
+    Signal {
+        targets: Vec<Target>,
+        force: bool,
+    },
     StopUnit(Unit),
+    RestartUnit(Unit),
+    /// Close it, and start it again as the menu of the desktop does.
+    RestartApp {
+        targets: Vec<Target>,
+        entry: MenuEntry,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +59,54 @@ pub struct Choice {
     pub action: Action,
 }
 
-pub fn choices(app: &App, process: Option<&Proc>) -> Vec<Choice> {
+/// The menu entry of a desktop app of this user, if it can be restarted.
+pub fn menu_entry(app: &App) -> Option<MenuEntry> {
+    let me = rustix::process::geteuid().as_raw();
+    let targets: Vec<Target> = app.processes.iter().map(Into::into).collect();
+    let mine = !targets.is_empty() && targets.iter().all(|t| t.uid == me);
+    if app.id.kind != AppKind::Desktop || !mine || targets.iter().any(|t| runs_us(t.pid)) {
+        return None;
+    }
+    let cgroups: Vec<String> = targets
+        .iter()
+        .filter(|t| t.alive())
+        .filter_map(|t| fs::read_to_string(format!("/proc/{}/cgroup", t.pid)).ok())
+        .filter_map(|text| Some(text.trim().rsplit("::").next()?.to_owned()))
+        .collect();
+    if cgroups.is_empty() {
+        return None;
+    }
+    identity::menu_entry(&app.id.id, &cgroups, &menu_dirs())
+}
+
+/// Whether AppScope runs inside this process, such as its terminal.
+fn runs_us(pid: u32) -> bool {
+    let mut at = std::process::id();
+    while at > 1 {
+        if at == pid {
+            return true;
+        }
+        let Some(stat) = process::stat(at) else {
+            return false;
+        };
+        at = stat.ppid;
+    }
+    false
+}
+
+fn menu_dirs() -> Vec<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let home = var("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(var("HOME")?).join(".local/share")));
+    let system = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    home.into_iter()
+        .chain(std::env::split_paths(&system))
+        .map(|d| d.join("applications"))
+        .collect()
+}
+
+pub fn choices(app: &App, process: Option<&Proc>, entry: Option<MenuEntry>) -> Vec<Choice> {
     let mut out = Vec::new();
     if app.id.kind == AppKind::Kernel {
         return out;
@@ -68,6 +130,10 @@ pub fn choices(app: &App, process: Option<&Proc>) -> Vec<Choice> {
             label: format!("Stop the {what} properly"),
             action: Action::StopUnit(unit.clone()),
         });
+        out.push(Choice {
+            label: format!("Restart the {what}"),
+            action: Action::RestartUnit(unit.clone()),
+        });
     }
     let all: Vec<Target> = app.processes.iter().map(Into::into).collect();
     if !all.is_empty() && !(process.is_some() && all.len() == 1) {
@@ -77,7 +143,13 @@ pub fn choices(app: &App, process: Option<&Proc>) -> Vec<Choice> {
         };
         out.push(Choice {
             label,
-            action: signal(all),
+            action: signal(all.clone()),
+        });
+    }
+    if let Some(entry) = entry {
+        out.push(Choice {
+            label: "Restart the app".into(),
+            action: Action::RestartApp { targets: all, entry },
         });
     }
     out
@@ -112,32 +184,89 @@ pub fn warning(app: &App) -> Option<&'static str> {
 }
 
 impl Action {
+    pub fn is_restart(&self) -> bool {
+        matches!(self, Self::RestartUnit(_) | Self::RestartApp { .. })
+    }
+
     /// Whether it needs the terminal for sudo's password question.
     pub fn needs_sudo(&self) -> bool {
         let me = rustix::process::geteuid().as_raw();
         match self {
             _ if me == 0 => false,
+            Self::RestartApp { .. } => false,
             Self::Signal { targets, .. } => targets.iter().any(|t| t.uid != me),
-            Self::StopUnit(unit) => matches!(unit, Unit::System(_)),
+            Self::StopUnit(unit) | Self::RestartUnit(unit) => matches!(unit, Unit::System(_)),
         }
     }
 
     pub fn run(&self) -> Result<()> {
         match self {
             Self::Signal { targets, force } => signal_all(targets, *force),
-            Self::StopUnit(Unit::Container(id)) => quiet(Command::new("docker").args(["stop", "--", id])),
-            Self::StopUnit(Unit::User(name)) => {
-                quiet(Command::new("systemctl").args(["--user", "stop", "--", name]))
-            }
-            Self::StopUnit(Unit::System(name)) => {
-                let mut c = Command::new(if self.needs_sudo() { "sudo" } else { "systemctl" });
-                if self.needs_sudo() {
-                    c.args(["-n", "systemctl"]);
-                }
-                quiet(c.args(["stop", "--", name]))
-            }
+            Self::StopUnit(unit) => self.manage(unit, "stop"),
+            Self::RestartUnit(unit) => self.manage(unit, "restart"),
+            Self::RestartApp { targets, entry } => restart_app(targets, entry),
         }
     }
+
+    fn manage(&self, unit: &Unit, verb: &str) -> Result<()> {
+        let mut c = match unit {
+            Unit::System(_) if self.needs_sudo() => {
+                let mut c = Command::new("sudo");
+                c.args(["-n", "systemctl"]);
+                c
+            }
+            Unit::System(_) => Command::new("systemctl"),
+            Unit::User(_) => {
+                let mut c = Command::new("systemctl");
+                c.arg("--user");
+                c
+            }
+            Unit::Container(_) => Command::new("docker"),
+        };
+        let (Unit::System(name) | Unit::User(name) | Unit::Container(name)) = unit;
+        quiet(c.args([verb, "--", name]))
+    }
+}
+
+fn restart_app(targets: &[Target], entry: &MenuEntry) -> Result<()> {
+    // First whether it can be started again, because after that it is closed.
+    quiet(Command::new("gio").arg("version"))?;
+    let env = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .context("cannot run systemctl")?;
+    if !String::from_utf8_lossy(&env.stdout).contains("DISPLAY=") {
+        bail!("there is no desktop to start it on");
+    }
+    signal_all(targets, false)?;
+    let start = Instant::now();
+    while targets.iter().any(|t| t.alive()) {
+        if start.elapsed() > CLOSING {
+            bail!("it does not close; maybe it asks you something");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // In a unit of its own, named as the desktop does. Started from here it
+    // would belong to our terminal, and end together with it.
+    let now = jiff::Timestamp::now().as_nanosecond();
+    let unit = format!("app-{}@{now:x}.service", identity::escape(&entry.id));
+    quiet(
+        Command::new("systemd-run")
+            .args(["--user", "--quiet", "--slice=app.slice"])
+            .args(["--property=ExitType=cgroup", &format!("--unit={unit}")])
+            .args(["--", "gio", "launch"])
+            .arg(&entry.file),
+    )
+    .context("it is closed, but did not start again")?;
+    thread::sleep(Duration::from_millis(1500));
+    let failed = Command::new("systemctl")
+        .args(["--user", "--quiet", "is-failed", "--", &unit])
+        .status();
+    if failed.is_ok_and(|s| s.success()) {
+        let _ = quiet(Command::new("systemctl").args(["--user", "reset-failed", "--", &unit]));
+        bail!("it is closed, but did not start again");
+    }
+    Ok(())
 }
 
 /// Asks for the password now, so the time spent typing cannot make a PID stale.
@@ -282,11 +411,34 @@ mod tests {
     fn offers_the_proper_way_first() {
         let snap = demo::snapshot(0);
         let app = |id: &str| snap.apps.iter().find(|a| a.id.id == id).unwrap();
-        let db = choices(app("shop-postgres-1"), None);
+        let db = choices(app("shop-postgres-1"), None, None);
         assert!(matches!(db[0].action, Action::StopUnit(Unit::Container(_))));
-        assert_eq!(db[1].label, "Stop all 3 processes");
-        assert!(choices(app("Linux kernel"), None).is_empty());
+        assert_eq!(db[1].label, "Restart the container");
+        assert!(matches!(db[1].action, Action::RestartUnit(Unit::Container(_))));
+        assert_eq!(db[2].label, "Stop all 3 processes");
+        assert!(choices(app("Linux kernel"), None, None).is_empty());
         let chrome = app("Google Chrome");
-        assert_eq!(choices(chrome, chrome.processes.first()).len(), 2);
+        assert_eq!(choices(chrome, chrome.processes.first(), None).len(), 2);
+        // The processes of the demo do not exist, so nothing can be started again.
+        assert_eq!(menu_entry(chrome), None);
+        let entry = MenuEntry {
+            id: "google-chrome".into(),
+            file: "/usr/share/applications/google-chrome.desktop".into(),
+        };
+        let all = choices(chrome, None, Some(entry));
+        assert_eq!((all.len(), all[1].label.as_str()), (2, "Restart the app"));
+        assert!(all[1].action.is_restart() && !all[0].action.is_restart());
+    }
+
+    #[test]
+    fn the_terminal_around_us_is_recognised() {
+        assert!(
+            runs_us(std::process::id())
+                && runs_us(rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32)
+        );
+        let (mut child, target) = sleeper("exec sleep 30");
+        assert!(!runs_us(target.pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

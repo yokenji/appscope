@@ -177,6 +177,66 @@ pub fn desktop_unit(cgroup: &str) -> Option<String> {
     cgroup.rsplit('/').find(unit).map(str::to_owned)
 }
 
+/// How the desktop's menu starts an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub id: String,
+    pub file: PathBuf,
+}
+
+/// Finds the menu entry of a desktop app from its name and the cgroups it runs
+/// in; earlier directories win. Not for terminals: a new one would not bring
+/// back the programs that ran in it.
+pub fn menu_entry(name: &str, cgroups: &[String], dirs: &[PathBuf]) -> Option<MenuEntry> {
+    let ids: Vec<String> = cgroups
+        .iter()
+        .filter_map(|c| match classify(c) {
+            Unit::Desktop(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut by_name = None;
+    for dir in dirs {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "desktop"))
+            .collect();
+        files.sort();
+        for file in files {
+            let Some(id) = file.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            // The user's own version of an entry replaces that of the system.
+            if !seen.insert(id.clone()) || TERMINALS.contains(&id.as_str()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let yes = |key| entry_value(&text, key) == Some("true");
+            if yes("NoDisplay=")
+                || yes("Hidden=")
+                || yes("Terminal=")
+                || entry_value(&text, "Exec=").is_none()
+            {
+                continue;
+            }
+            let entry = MenuEntry { id, file };
+            if ids.contains(&entry.id) {
+                return Some(entry);
+            }
+            if by_name.is_none() && entry_value(&text, "Name=") == Some(name) {
+                by_name = Some(entry);
+            }
+        }
+    }
+    by_name
+}
+
 #[derive(Debug, PartialEq)]
 enum Unit<'a> {
     Container(&'a str),
@@ -225,6 +285,19 @@ fn desktop_id(unit: &str) -> Option<String> {
         service.split_once('@').map_or(service, |(id, _)| id)
     };
     Some(unescape(id))
+}
+
+/// Makes a name fit for a systemd unit; the opposite of `unescape`.
+pub fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for (i, b) in s.bytes().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b':' || (b == b'.' && i > 0) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
 }
 
 /// Undoes systemd's `\xNN` escaping in unit names.
@@ -523,6 +596,38 @@ mod tests {
         let exe = "/home/u/.local/share/claude/versions/2.1.358";
         assert_eq!(id("/", exe, &["claude", "--resume"]).id, "claude");
         assert_eq!(id("/", exe, &[exe]).id, "comm");
+    }
+
+    #[test]
+    fn the_menu_entry_of_an_app_is_found() {
+        let root = std::env::temp_dir().join(format!("appscope-menu-{}", std::process::id()));
+        let dirs = [root.join("mine"), root.join("system")];
+        let write = |dir: usize, id: &str, text: &str| {
+            fs::create_dir_all(&dirs[dir]).unwrap();
+            let text = format!("[Desktop Entry]\nExec=x\n{text}\n");
+            fs::write(dirs[dir].join(format!("{id}.desktop")), text).unwrap();
+        };
+        write(1, "com.web.Browser", "Name=Browser\nNoDisplay=true");
+        write(1, "web-browser", "Name=Browser");
+        write(1, "notes", "Name=Notes");
+        write(0, "notes", "Name=My notes");
+        write(1, "top", "Name=Top\nTerminal=true");
+        write(1, "kitty", "Name=kitty");
+        let find = |name: &str, unit: &str| {
+            let cgroup = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}");
+            menu_entry(name, &[cgroup], &dirs).map(|e| e.file)
+        };
+        // The entry it was started with is hidden, but another has the same name.
+        let browser = find("Browser", "app-com.web.Browser@1.service");
+        assert_eq!(browser, Some(dirs[1].join("web-browser.desktop")));
+        let notes = find("Notes", "app-notes-12.scope");
+        assert_eq!(notes, Some(dirs[0].join("notes.desktop")));
+        assert_eq!(find("Top", "app-top-1.scope"), None);
+        assert_eq!(find("kitty", "app-kitty-1.scope"), None);
+        assert_eq!(find("Other", "app-other-1.scope"), None);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(escape("web-browser"), "web\\x2dbrowser");
+        assert_eq!(unescape(&escape(".a b-é_1.c")), ".a b-é_1.c");
     }
 
     #[test]

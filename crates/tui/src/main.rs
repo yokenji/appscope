@@ -342,12 +342,12 @@ fn run(
                 }
                 Effect::Sudo(action) => {
                     close();
-                    println!("AppScope needs your password to stop this:");
+                    println!("AppScope needs your password for this:");
                     let allowed = kill::ask_password();
                     *terminal = open();
                     match allowed {
                         Ok(()) => app.start_kill(action),
-                        Err(e) => app.failed(format!("Not stopped: {e}")),
+                        Err(e) => app.failed(format!("Nothing was done: {e}")),
                     }
                 }
             }

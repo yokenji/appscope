@@ -23,7 +23,7 @@ const HELP: &[(&str, &str)] = &[
     ("l", "Logs of the app; / searches in them, → ← other log"),
     ("→ ←", "Open or close: processes, folders"),
     ("▸", "Closed branch: the numbers are for all processes in it"),
-    ("k", "Stop an app or process (asks first)"),
+    ("k", "Stop or restart an app or service (asks first)"),
     ("s  S", "Choose the column to sort by; reverse the order"),
     ("t", "Live, today, 7 days or 30 days"),
     ("1 2 3 4", "On the main screen: Apps, Network, Disk, System"),

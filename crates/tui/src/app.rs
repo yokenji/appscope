@@ -524,7 +524,9 @@ impl App {
 
     fn killed(&mut self, action: Action, result: Result<(), String>) {
         match (result, action) {
+            (Err(e), action) if action.is_restart() => self.say(format!("Could not restart it: {e}"), true),
             (Err(e), _) => self.say(format!("Could not stop it: {e}"), true),
+            (Ok(()), action) if action.is_restart() => self.say("Restarted".into(), false),
             (
                 Ok(()),
                 Action::Signal {
@@ -1460,7 +1462,12 @@ impl App {
     }
 
     pub fn start_kill(&mut self, action: Action) {
-        self.say("Stopping…".into(), false);
+        let text = if action.is_restart() {
+            "Restarting…"
+        } else {
+            "Stopping…"
+        };
+        self.say(text.into(), false);
         self.commands.push(Command::Kill(action));
     }
 
@@ -1773,14 +1780,18 @@ impl App {
             return;
         };
         let process = pid.and_then(|pid| app.processes.iter().find(|p| p.pid == pid));
-        let choices = kill::choices(app, process);
+        let choices = kill::choices(app, process, kill::menu_entry(app));
         if choices.is_empty() {
             self.say("The Linux kernel cannot be stopped".into(), true);
             return;
         }
         let warning = kill::warning(app);
         self.popup = Some(Popup::Kill {
-            title: format!("Stop {}?", id.id),
+            title: if choices.iter().any(|c| c.action.is_restart()) {
+                format!("Stop or restart {}?", id.id)
+            } else {
+                format!("Stop {}?", id.id)
+            },
             warning,
             choices,
             selected: 0,

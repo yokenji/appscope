@@ -72,8 +72,9 @@ Your settings stay in `~/.config/appscope`.
 3. Press `Enter` to open the app: its processes, network, files and disk space.
 4. Press `2` for the network traffic per app and port, `3` for disks, `4` for the whole system.
 5. Press `/` to search, for example for a name, or for a port with `:443`.
-6. Press `k` to stop an app. It always asks first. For system services and apps of other
-   users, `sudo` asks for your password.
+6. Press `k` to stop or restart an app, service or container. It always asks first. For system
+   services and apps of other users, `sudo` asks for your password. An app from your menu is
+   closed and opened again, but never by force. Terminals and other programs can only be stopped.
 
 Press `?` for all keys and `q` to quit.
 
@@ -120,7 +121,7 @@ apps. Very short TCP connections can be missed. The server needs an Intel or AMD
 | `l` | Logs of the app, see below |
 | `→` `←` | Open or close: processes of an app, branches of the process and file trees |
 | `b` | Scroll the next box that has a scrollbar, with `↑` `↓`; `Esc` goes back to the list |
-| `k` | Stop an app or process; always asks first |
+| `k` | Stop or restart an app, service or container; always asks first |
 | `s` `S` | Choose the column to sort by, for every table on screen; reverse the order |
 | `t` | Live, today, 7 days, 30 days |
 | `1`-`4` | On the main screen: Apps, Network, Disk, System |
